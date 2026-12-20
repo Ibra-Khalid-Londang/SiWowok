@@ -193,22 +193,71 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+function parseIsoDate(iso: string): Date {
+  if (!iso) return new Date(NaN);
+  const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(iso);
+  const normalized = hasTz ? iso : `${iso.replace(" ", "T")}Z`;
+  return new Date(normalized);
+}
+
+function formatLocalTime(iso: string): string {
+  const dt = parseIsoDate(iso);
+  if (Number.isNaN(dt.getTime())) return iso.slice(11, 16);
+  const hh = String(dt.getHours()).padStart(2, "0");
+  const mm = String(dt.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
+}
+
+function formatLocalDate(iso: string): string {
+  const dt = parseIsoDate(iso);
+  if (Number.isNaN(dt.getTime())) return iso.slice(0, 10);
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function getLocalDateInputValue(): string {
+  const dt = new Date();
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  const d = String(dt.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function getLocalYearMonth(): string {
+  const dt = new Date();
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, "0");
+  return `${y}-${m}`;
+}
+
 function renderFormattedText(text: string) {
   return text.split("\n").map((line, lineIdx) => {
-    const parts = line.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
+    if (!line.trim()) {
+      return <div key={lineIdx} className="h-1.5" />;
+    }
+    const parts = line.split(/(\*\*[^*]+\*\*|\*[^*\n]+\*|_[^_\n]+_)/g);
     return (
-      <p key={lineIdx} className={lineIdx > 0 ? "mt-1.5" : ""}>
+      <p key={lineIdx} className={lineIdx > 0 ? "mt-1" : ""}>
         {parts.map((part, i) => {
-          if (part.startsWith("**") && part.endsWith("**")) {
+          if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
             return (
               <strong key={i} className="font-semibold">
                 {part.slice(2, -2)}
               </strong>
             );
           }
-          if (part.startsWith("*") && part.endsWith("*")) {
+          if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
             return (
-              <em key={i} className="italic opacity-90">
+              <strong key={i} className="font-semibold">
+                {part.slice(1, -1)}
+              </strong>
+            );
+          }
+          if (part.startsWith("_") && part.endsWith("_") && part.length > 2) {
+            return (
+              <em key={i} className="italic opacity-85">
                 {part.slice(1, -1)}
               </em>
             );
@@ -236,6 +285,22 @@ export default function App() {
     const saved = localStorage.getItem("wowok_style") as UiStyle | null;
     return saved && VALID_STYLES.has(saved) ? saved : "aurora";
   });
+
+  useEffect(() => {
+    const isAndroidShell =
+      typeof window !== "undefined" &&
+      ("__TAURI_INTERNALS__" in window || window.location.hostname === "tauri.localhost") &&
+      /Android/i.test(navigator.userAgent);
+    if (isAndroidShell) {
+      const root = document.documentElement;
+      if (!root.style.getPropertyValue("--android-safe-top")) {
+        root.style.setProperty("--android-safe-top", "34px");
+      }
+      if (!root.style.getPropertyValue("--android-safe-bottom")) {
+        root.style.setProperty("--android-safe-bottom", "16px");
+      }
+    }
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
@@ -299,7 +364,7 @@ export default function App() {
   const [txWalletId, setTxWalletId] = useState("");
   const [txTargetWalletId, setTxTargetWalletId] = useState("");
   const [txCategoryId, setTxCategoryId] = useState("");
-  const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [txDate, setTxDate] = useState(() => getLocalDateInputValue());
   const [formError, setFormError] = useState<string | null>(null);
 
   // State Modal Tambah / Edit Dompet
@@ -336,9 +401,7 @@ export default function App() {
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
 
   // Filter Riwayat Transaksi & Pemilih Bulan Dashboard
-  const [selectedMonth, setSelectedMonth] = useState<string>(() =>
-    new Date().toISOString().slice(0, 7)
-  );
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => getLocalYearMonth());
   const [searchQuery, setSearchQuery] = useState("");
   const [filterWallet, setFilterWallet] = useState("ALL");
   const [filterType, setFilterType] = useState("ALL");
@@ -361,6 +424,7 @@ export default function App() {
   const [chatLoading, setChatLoading] = useState(false);
   const [geminiConfigured, setGeminiConfigured] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const chatListRef = useRef<HTMLDivElement | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
 
   // Paginasi Riwayat Transaksi Anti-Lemot
@@ -513,10 +577,10 @@ export default function App() {
   }, [triggerSync, loadChat]);
 
   useEffect(() => {
-    if (activeTab === "chat") {
-      chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    if (activeTab === "chat" && chatListRef.current) {
+      chatListRef.current.scrollTop = chatListRef.current.scrollHeight;
     }
-  }, [chatMessages, activeTab]);
+  }, [chatMessages, chatLoading, activeTab]);
 
   // Tutup modal / bottom sheet dengan tombol Escape
   useEffect(() => {
@@ -695,7 +759,7 @@ export default function App() {
       (c) => c.kind === (presetType === "INCOME" ? "INCOME" : "EXPENSE")
     );
     setTxCategoryId(matchingCat?.id || "");
-    setTxDate(new Date().toISOString().slice(0, 10));
+    setTxDate(getLocalDateInputValue());
     setFormError(null);
     setTxModalOpen(true);
   };
@@ -960,9 +1024,8 @@ export default function App() {
   };
 
   // Handler Chat dengan Wowok
-  const handleSendChat = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const text = chatInput.trim();
+  const submitChatText = async (rawText: string) => {
+    const text = rawText.trim();
     if (!text || !isOnline || chatLoading) return;
 
     const tempUserMsg: ChatMessage = {
@@ -990,7 +1053,7 @@ export default function App() {
           sender: "WOWOK",
           message:
             err instanceof Error
-              ? `Waduh koneksi ke otak Wowok terputus: ${err.message}`
+              ? `Koneksi ke server Wowok terganggu: ${err.message}`
               : "Gagal mengirim pesan ke Wowok.",
           created_at: new Date().toISOString(),
         },
@@ -998,6 +1061,11 @@ export default function App() {
     } finally {
       setChatLoading(false);
     }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitChatText(chatInput);
   };
 
   const handleQuickAction = async (actionId: string) => {
@@ -1060,14 +1128,17 @@ export default function App() {
         <div className="glass-ambient-bg" aria-hidden="true" />
         <div className="glass-grain-layer" aria-hidden="true" />
 
-        <div className="fixed top-[calc(env(safe-area-inset-top)+16px)] right-4 z-20">
+        <div
+          className="fixed right-4 z-20"
+          style={{ top: "calc(var(--safe-top) + 14px)" }}
+        >
           <button
             type="button"
             onPointerDown={triggerGlassRipple}
             onClick={() => setDarkMode((d) => !d)}
             title={darkMode ? "Mode Terang" : "Mode Gelap"}
             aria-label={darkMode ? "Mode Terang" : "Mode Gelap"}
-            className="glass-press glass-btn p-2.5 rounded-2xl text-slate-700 dark:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
+            className="glass-press glass-btn w-10 h-10 flex items-center justify-center rounded-2xl text-slate-700 dark:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
           >
             {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
           </button>
@@ -1262,8 +1333,8 @@ export default function App() {
       <div className="glass-grain-layer" aria-hidden="true" />
 
       {/* Top Header Kaca Tipis (Mobile tenang tanpa tombol Logout terbuka) */}
-      <header className="glass-header sticky top-0 z-20 pt-[env(safe-area-inset-top)]">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-[58px] md:h-[64px] flex items-center justify-between gap-3">
+      <header className="glass-header app-header-safe sticky top-0 z-20">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-[58px] md:h-[64px] flex items-center justify-between gap-2.5">
           <button
             type="button"
             onPointerDown={triggerGlassRipple}
@@ -1332,7 +1403,7 @@ export default function App() {
                 onPointerDown={triggerGlassRipple}
                 onClick={triggerSync}
                 title="Live Sync aktif — ketuk untuk refresh"
-                className="glass-press glass-btn h-9 px-2.5 sm:px-3 rounded-xl flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                className="glass-press glass-btn h-10 px-2.5 sm:px-3 rounded-xl flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
                 {isSyncing ? (
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
@@ -1347,7 +1418,7 @@ export default function App() {
                 </span>
               </button>
             ) : (
-              <div className="glass-btn h-9 px-2.5 sm:px-3 rounded-xl flex items-center gap-1.5 text-amber-700 dark:text-amber-300 text-xs font-semibold">
+              <div className="glass-btn h-10 px-2.5 sm:px-3 rounded-xl flex items-center gap-1.5 text-amber-700 dark:text-amber-300 text-xs font-semibold">
                 <CloudOff className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">
                   Offline{pendingSyncCount > 0 ? ` (${pendingSyncCount})` : ""}
@@ -1359,7 +1430,8 @@ export default function App() {
               onPointerDown={triggerGlassRipple}
               onClick={() => setDarkMode((d) => !d)}
               title={darkMode ? "Beralih ke Mode Terang" : "Beralih ke Mode Gelap"}
-              className="glass-press glass-btn w-9 h-9 rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              aria-label={darkMode ? "Beralih ke Mode Terang" : "Beralih ke Mode Gelap"}
+              className="glass-press glass-btn w-10 h-10 rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
@@ -1369,7 +1441,7 @@ export default function App() {
               onPointerDown={triggerGlassRipple}
               onClick={openProfileModal}
               title="Pengaturan Akun & Keluar"
-              className="hidden md:flex glass-press glass-btn w-9 h-9 rounded-xl items-center justify-center text-xs font-extrabold text-[#0B0E14] dark:text-white cursor-pointer overflow-hidden"
+              className="hidden md:flex glass-press glass-btn w-10 h-10 rounded-xl items-center justify-center text-xs font-extrabold text-[#0B0E14] dark:text-white cursor-pointer overflow-hidden"
             >
               {user.avatar_url ? (
                 <img src={user.avatar_url} alt={user.name} className="w-full h-full object-cover" />
@@ -1446,23 +1518,25 @@ export default function App() {
                     </button>
                   </div>
 
-                  <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-full glass-inset text-xs font-semibold">
+                  <div className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full glass-inset text-xs font-semibold shrink-0">
                     <button
                       type="button"
                       onClick={() => setSelectedMonth((m) => shiftYearMonth(m, -1))}
                       title="Bulan sebelumnya"
-                      className="p-0.5 rounded-full text-slate-600 dark:text-slate-300 hover:text-blue-500 cursor-pointer"
+                      aria-label="Bulan sebelumnya"
+                      className="w-7 h-7 flex items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:text-blue-500 cursor-pointer"
                     >
                       <ChevronLeft className="w-3.5 h-3.5" />
                     </button>
-                    <span className="px-2 tabular-nums whitespace-nowrap text-[11px] font-bold">
+                    <span className="px-1.5 tabular-nums whitespace-nowrap text-[11px] font-bold">
                       {formatMonthLabel(selectedMonth)}
                     </span>
                     <button
                       type="button"
                       onClick={() => setSelectedMonth((m) => shiftYearMonth(m, 1))}
                       title="Bulan berikutnya"
-                      className="p-0.5 rounded-full text-slate-600 dark:text-slate-300 hover:text-blue-500 cursor-pointer"
+                      aria-label="Bulan berikutnya"
+                      className="w-7 h-7 flex items-center justify-center rounded-full text-slate-600 dark:text-slate-300 hover:text-blue-500 cursor-pointer"
                     >
                       <ChevronRight className="w-3.5 h-3.5" />
                     </button>
@@ -1491,11 +1565,11 @@ export default function App() {
                     </div>
                     <div className="w-full h-1.5 rounded-full glass-inset overflow-hidden flex">
                       <div
-                        className="h-full transition-all duration-300"
+                        className="h-full transition-[width] duration-300"
                         style={{ width: `${incomeRatioPct}%`, background: "var(--accent-solid)" }}
                       />
                       <div
-                        className="h-full bg-slate-400/70 dark:bg-white/30 transition-all duration-300"
+                        className="h-full bg-slate-400/70 dark:bg-white/30 transition-[width] duration-300"
                         style={{ width: `${100 - incomeRatioPct}%` }}
                       />
                     </div>
@@ -1508,10 +1582,10 @@ export default function App() {
               </div>
 
               {/* Mobile Asymmetric Micro-Bento Row (Arus Kas + 2x2 Aksi Cepat) */}
-              <div className="grid grid-cols-12 gap-3 lg:hidden watch-stack">
+              <div className="grid grid-cols-12 gap-2.5 sm:gap-3 lg:hidden watch-stack">
                 <div
                   onPointerMove={updateGlassGlare}
-                  className="col-span-5 glass-card glass-glare rounded-[20px] p-3.5 flex flex-col justify-between gap-2.5 watch-flow-row"
+                  className="col-span-5 min-w-0 glass-card glass-glare rounded-[20px] p-3.5 flex flex-col justify-between gap-2.5 watch-flow-row"
                 >
                   <div>
                     <div className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-300/75 flex items-center gap-1">
@@ -1532,7 +1606,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="col-span-7 glass-card rounded-[20px] p-2.5 grid grid-cols-2 gap-2">
+                <div className="col-span-7 min-w-0 glass-card rounded-[20px] p-2.5 grid grid-cols-2 gap-2">
                   <button
                     onPointerDown={triggerGlassRipple}
                     onClick={() => openCreateTxModal("EXPENSE")}
@@ -1708,7 +1782,7 @@ export default function App() {
                       }}
                       onPointerMove={updateGlassGlare}
                       onClick={() => setActiveWalletSheet(w)}
-                      className="tile-reveal glass-press glass-tile glass-glare rounded-2xl p-3 sm:p-4 text-left flex flex-col justify-between gap-2.5 min-h-[88px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 watch-wallet-card"
+                      className="tile-reveal min-w-0 glass-press glass-tile glass-glare rounded-2xl p-3 sm:p-4 text-left flex flex-col justify-between gap-2.5 min-h-[88px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 watch-wallet-card"
                     >
                       <div className="flex items-center justify-between gap-1.5">
                         <WalletBrandBadge brand={brand} size="sm" />
@@ -1801,9 +1875,11 @@ export default function App() {
                       const catObj = t.category_id ? categoryMap.get(t.category_id) : null;
 
                       return (
-                        <div
+                        <button
                           key={t.id}
-                          className="py-2.5 flex items-center justify-between gap-3"
+                          type="button"
+                          onClick={() => openEditTxModal(t)}
+                          className="w-full text-left py-2.5 flex items-center justify-between gap-3 rounded-xl px-1 -mx-1 hover:bg-black/[0.03] dark:hover:bg-white/[0.04] transition-colors cursor-pointer"
                         >
                           <div className="min-w-0 flex items-center gap-3">
                             <WalletBrandBadge brand={srcBrand} size="xs" />
@@ -1812,7 +1888,7 @@ export default function App() {
                                 {t.description || "Transaksi"}
                               </div>
                               <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                                {t.tx_date.slice(0, 10)} &bull;{" "}
+                                {formatLocalDate(t.tx_date)} &bull;{" "}
                                 {t.tx_type === "TRANSFER"
                                   ? `${srcW} → ${dstW || "Tujuan"}`
                                   : `${catObj?.name || "Lainnya"} • ${srcW}`}
@@ -1833,7 +1909,7 @@ export default function App() {
                             {t.tx_type === "INCOME" ? "+" : t.tx_type === "EXPENSE" ? "-" : ""}
                             {maskRupiah(t.amount)}
                           </div>
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
@@ -1886,7 +1962,7 @@ export default function App() {
                           </div>
                           <div className="w-full h-1.5 rounded-full glass-inset overflow-hidden">
                             <div
-                              className="h-full rounded-full transition-all duration-300"
+                              className="h-full rounded-full transition-[width] duration-300"
                               style={{ width: `${pct}%`, backgroundColor: item.color }}
                             />
                           </div>
@@ -1902,72 +1978,98 @@ export default function App() {
 
         {/* ==================== TAB 2: RUANG CHAT WOWOK ==================== */}
         {activeTab === "chat" && (
-          <div className="glass-card rounded-3xl overflow-hidden flex flex-col h-[calc(100dvh-11.8rem)] md:h-[calc(100dvh-8.2rem)] min-h-[420px]">
-            <div className="px-5 py-4 border-b glass-divider flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-2xl text-white glass-press glass-btn-primary flex items-center justify-center font-extrabold">
-                  W
+          <div className="glass-card rounded-3xl overflow-hidden flex flex-col w-full min-w-0 h-[calc(100dvh-var(--safe-top)-11.4rem)] min-h-[260px] md:h-[calc(100dvh-8.2rem)] md:min-h-[420px]">
+            <div className="px-3.5 sm:px-5 py-3 border-b glass-divider flex items-center justify-between gap-2.5 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="relative shrink-0">
+                  <img
+                    src="/icon-192.png"
+                    alt="Wowok AI"
+                    className="w-10 h-10 rounded-2xl object-cover ring-1 ring-white/25 shadow-sm"
+                  />
+                  <span
+                    className={`w-2.5 h-2.5 rounded-full ring-2 ring-white dark:ring-[#0F131E] absolute -bottom-0.5 -right-0.5 ${
+                      isOnline ? "bg-emerald-500" : "bg-amber-500"
+                    }`}
+                  />
                 </div>
-                <div>
-                  <div className="font-bold text-sm text-[#0B0E14] dark:text-[#F4F6FA]">
-                    Wowok ("Wok") — Bendahara Cerewetmu
-                  </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span>
-                      Khusus Keuangan • Foto Struk Langsung Dihapus{" "}
-                      {geminiConfigured ? "• Gemini Aktif" : "• Fast-Engine Aktif"}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-bold text-sm text-[#0B0E14] dark:text-[#F4F6FA] truncate">
+                      Wowok AI
                     </span>
+                    <span className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold glass-inset text-emerald-700 dark:text-emerald-300">
+                      <ShieldCheck className="w-3 h-3" />
+                      {geminiConfigured ? "Gemini" : "Lokal"}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                    Sinkron WA &bull; Struk otomatis dihapus
                   </div>
                 </div>
               </div>
             </div>
 
             {!isOnline ? (
-              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-                <div className="w-16 h-16 rounded-2xl glass-inset text-amber-700 dark:text-amber-400 flex items-center justify-center mb-4">
-                  <CloudOff className="w-8 h-8" />
+              <div className="flex-1 flex flex-col items-center justify-center p-6 sm:p-8 text-center">
+                <div className="w-14 h-14 rounded-2xl glass-inset text-amber-700 dark:text-amber-400 flex items-center justify-center mb-4">
+                  <CloudOff className="w-7 h-7" />
                 </div>
-                <h3 className="text-lg font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
-                  Wowok Lagi Gak Ada Sinyal Internet Nih!
+                <h3 className="text-base sm:text-lg font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                  Wowok Lagi Offline
                 </h3>
-                <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md mt-2">
-                  Chatbot AI Wowok butuh koneksi online supaya bisa diajak ngobrol &
-                  baca struk. Selama offline, kamu tetap bisa mencatat pemasukan atau
-                  pengeluaran secara manual dan datanya 100% aman!
+                <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-sm mt-1.5">
+                  Chat AI butuh koneksi internet. Selama offline, kamu tetap bisa mencatat
+                  transaksi manual dan datanya aman tersinkron otomatis nanti.
                 </p>
                 <button
                   onClick={() => openCreateTxModal("EXPENSE")}
-                  className="mt-5 px-5 py-2.5 rounded-2xl text-white font-semibold text-sm glass-press glass-btn-primary cursor-pointer"
+                  className="mt-5 px-5 min-h-[44px] rounded-2xl text-white font-semibold text-sm glass-press glass-btn-primary cursor-pointer"
                 >
-                  Catat Transaksi Manual (Offline)
+                  Catat Manual (Offline)
                 </button>
               </div>
             ) : (
               <>
-                <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 glass-inset mx-3 mt-3 rounded-2xl">
+                <div
+                  ref={chatListRef}
+                  className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain p-3 sm:p-4 space-y-3 glass-inset mx-2.5 sm:mx-3 mt-2.5 sm:mt-3 rounded-2xl"
+                >
                   {hasMoreChat && (
                     <div className="flex justify-center">
                       <button
                         type="button"
                         disabled={loadingMoreChat}
                         onClick={loadOlderChat}
-                        className="px-3.5 py-1.5 rounded-xl glass-press glass-btn text-xs font-semibold text-blue-600 dark:text-blue-400 cursor-pointer disabled:opacity-50"
+                        className="px-3.5 py-2 rounded-xl glass-press glass-btn text-xs font-semibold text-blue-600 dark:text-blue-400 cursor-pointer disabled:opacity-50"
                       >
                         {loadingMoreChat ? "Memuat..." : "Muat pesan sebelumnya"}
                       </button>
                     </div>
                   )}
                   {chatMessages.length === 0 && (
-                    <div className="glass-tile rounded-2xl p-4 text-sm text-slate-700 dark:text-slate-300">
-                      <p className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] mb-1">
-                        Halo {user.name}! Aku Wowok, asisten keuanganmu.
-                      </p>
-                      <p className="text-slate-600 dark:text-slate-400">
-                        Ketik aja uang masuk, pengeluaran, pindah saldo, atau tanya kondisi
-                        dompetmu dengan bahasa sehari-hari. Kalau ada yang salah tangkap,
-                        tinggal ralat aja lewat chat!
-                      </p>
+                    <div className="glass-tile rounded-2xl p-4 text-sm text-slate-700 dark:text-slate-300 space-y-3">
+                      <div>
+                        <p className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] mb-1">
+                          Halo {user.name}! Aku Wowok.
+                        </p>
+                        <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400">
+                          Tulis transaksi harian, kirim foto struk, atau langsung cek kondisi dompetmu di bawah.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {["Cek saldo", "Rekap bulan ini", "Pengeluaran hari ini"].map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            disabled={chatLoading}
+                            onClick={() => submitChatText(chip)}
+                            className="glass-press glass-btn px-3 py-1.5 rounded-xl text-xs font-semibold text-blue-600 dark:text-blue-300 cursor-pointer disabled:opacity-50"
+                          >
+                            {chip}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   )}
 
@@ -1979,22 +2081,22 @@ export default function App() {
                         className={`flex ${isUser ? "justify-end" : "justify-start"}`}
                       >
                         <div
-                          className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                          className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-3.5 py-2.5 text-[13.5px] sm:text-sm leading-relaxed break-words ${
                             isUser
-                              ? "text-white glass-press glass-btn-primary rounded-br-md"
+                              ? "text-white glass-btn-primary rounded-br-md"
                               : "glass-tile text-[#111318] dark:text-slate-100 rounded-bl-md"
                           }`}
                         >
                           {renderFormattedText(msg.message)}
                           <div
-                            className={`text-[11px] mt-1 ${
+                            className={`text-[10.5px] mt-1 tabular-nums ${
                               isUser
-                                ? "text-slate-400 dark:text-blue-100/80"
-                                : "text-slate-400 dark:text-slate-500"
+                                ? "text-white/75 text-right"
+                                : "text-slate-500 dark:text-slate-400"
                             }`}
                           >
                             {msg.channel === "WA" ? "via WhatsApp • " : ""}
-                            {msg.created_at.slice(11, 16)}
+                            {formatLocalTime(msg.created_at)}
                           </div>
                         </div>
                       </div>
@@ -2003,8 +2105,9 @@ export default function App() {
 
                   {chatLoading && (
                     <div className="flex justify-start">
-                      <div className="glass-tile rounded-2xl px-4 py-2.5 text-sm text-slate-500 dark:text-slate-400">
-                        Wowok lagi ngitungin angka dompetmu...
+                      <div className="glass-tile rounded-2xl rounded-bl-md px-3.5 py-2.5 text-xs sm:text-sm text-slate-600 dark:text-slate-300 flex items-center gap-2">
+                        <span className="w-2 h-2 rounded-full bg-blue-500 animate-pulse" />
+                        Wowok sedang memproses...
                       </div>
                     </div>
                   )}
@@ -2012,8 +2115,8 @@ export default function App() {
                 </div>
 
                 {quickActions.length > 0 && (
-                  <div className="px-4 pt-3 flex flex-wrap items-center gap-2">
-                    <span className="text-xs font-bold text-[#111318] dark:text-blue-300 mr-1">
+                  <div className="px-3 sm:px-4 pt-2.5 flex flex-wrap items-center gap-2 shrink-0">
+                    <span className="text-[11px] font-bold text-[#111318] dark:text-blue-300">
                       Konfirmasi:
                     </span>
                     {quickActions.map((act) => (
@@ -2021,7 +2124,7 @@ export default function App() {
                         key={act.id}
                         disabled={chatLoading}
                         onClick={() => handleQuickAction(act.id)}
-                        className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                        className={`px-3.5 py-2 min-h-[38px] rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-50 ${
                           act.style === "primary"
                             ? "text-white glass-press glass-btn-primary"
                             : act.style === "danger"
@@ -2037,7 +2140,7 @@ export default function App() {
 
                 <form
                   onSubmit={handleSendChat}
-                  className="p-3.5 flex items-center gap-2.5"
+                  className="mt-2 px-2.5 sm:px-3.5 py-2.5 sm:py-3 flex items-center gap-2 min-w-0 shrink-0 border-t glass-divider"
                 >
                   <input
                     ref={fileInputRef}
@@ -2050,8 +2153,9 @@ export default function App() {
                     type="button"
                     disabled={chatLoading}
                     onClick={() => fileInputRef.current?.click()}
-                    title="Kirim Foto Struk / QRIS (Langsung dihapus setelah dibaca)"
-                    className="p-3 rounded-2xl glass-press glass-btn text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer disabled:opacity-50"
+                    title="Kirim foto struk / QRIS"
+                    aria-label="Kirim foto struk"
+                    className="shrink-0 w-11 h-11 rounded-2xl glass-press glass-btn flex items-center justify-center text-slate-700 dark:text-slate-200 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer disabled:opacity-50"
                   >
                     <Camera className="w-5 h-5" />
                   </button>
@@ -2060,14 +2164,16 @@ export default function App() {
                     type="text"
                     value={chatInput}
                     onChange={(e) => setChatInput(e.target.value)}
-                    placeholder="Tulis transaksi atau tanya kondisi keuanganmu..."
-                    className="flex-1 px-4 py-3 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                    placeholder="Catat atau tanya Wowok..."
+                    aria-label="Tulis pesan untuk Wowok"
+                    className="min-w-0 flex-1 w-full h-11 px-3.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-[15px] sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
                   />
 
                   <button
                     type="submit"
                     disabled={chatLoading || !chatInput.trim()}
-                    className="px-4 py-3 rounded-2xl text-white font-semibold text-sm flex items-center gap-1.5 glass-press glass-btn-primary cursor-pointer disabled:opacity-50"
+                    aria-label="Kirim pesan"
+                    className="shrink-0 h-11 w-11 sm:w-auto sm:px-4 rounded-2xl text-white font-semibold text-sm flex items-center justify-center gap-1.5 glass-press glass-btn-primary cursor-pointer disabled:opacity-50"
                   >
                     <Send className="w-4 h-4" />
                     <span className="hidden sm:inline">Kirim</span>
@@ -2100,22 +2206,22 @@ export default function App() {
               </button>
             </div>
 
-            <div className="glass-card rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-              <div className="relative">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+            <div className="glass-card rounded-2xl p-3.5 sm:p-4 grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3.5">
+              <div className="relative min-w-0">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   placeholder="Cari transaksi atau kategori..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-10 pr-3 py-2.5 rounded-xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  className="w-full min-w-0 pl-10 pr-3 h-11 rounded-xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-[15px] sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
                 />
               </div>
 
               <select
                 value={filterWallet}
                 onChange={(e) => setFilterWallet(e.target.value)}
-                className="px-3.5 py-2.5 rounded-xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                className="w-full min-w-0 px-3.5 h-11 rounded-xl glass-inset text-[15px] sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
               >
                 <option value="ALL">Semua Dompet</option>
                 {wallets.map((w) => (
@@ -2128,7 +2234,7 @@ export default function App() {
               <select
                 value={filterType}
                 onChange={(e) => setFilterType(e.target.value)}
-                className="px-3.5 py-2.5 rounded-xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                className="w-full min-w-0 px-3.5 h-11 rounded-xl glass-inset text-[15px] sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
               >
                 <option value="ALL">Semua Jenis Transaksi</option>
                 <option value="EXPENSE">Pengeluaran</option>
@@ -2157,28 +2263,47 @@ export default function App() {
                     return (
                       <div
                         key={t.id}
-                        className="p-4 sm:px-6 flex items-center justify-between gap-3"
+                        className="p-3.5 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3"
                       >
-                        <div className="flex items-center gap-3 min-w-0">
-                          <WalletBrandBadge brand={srcBrand} size="sm" />
+                        <div className="flex items-start sm:items-center justify-between gap-2.5 min-w-0 flex-1">
+                          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
+                            <WalletBrandBadge brand={srcBrand} size="sm" />
 
-                          <div className="min-w-0">
-                            <div className="font-semibold text-sm text-[#0B0E14] dark:text-[#F4F6FA] truncate">
-                              {t.description || "Transaksi"}
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold text-[13.5px] sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] truncate">
+                                {t.description || "Transaksi"}
+                              </div>
+                              <div className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                                {formatLocalDate(t.tx_date)} &bull;{" "}
+                                {t.tx_type === "TRANSFER"
+                                  ? `${srcW} → ${dstW || "-"}`
+                                  : `${cat || "Lainnya"} • ${srcW}`}{" "}
+                                &bull; <span className="uppercase">{t.source}</span>
+                              </div>
                             </div>
-                            <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                              {t.tx_date.slice(0, 10)} &bull;{" "}
-                              {t.tx_type === "TRANSFER"
-                                ? `${srcW} → ${dstW || "-"}`
-                                : `${cat || "Lainnya"} • ${srcW}`}{" "}
-                              &bull; <span className="uppercase">{t.source}</span>
-                            </div>
+                          </div>
+
+                          <div
+                            className={`sm:hidden font-bold text-[13.5px] tabular-nums whitespace-nowrap shrink-0 pt-0.5 ${
+                              t.tx_type === "INCOME"
+                                ? "text-emerald-700 dark:text-emerald-400"
+                                : t.tx_type === "TRANSFER"
+                                ? "text-slate-800 dark:text-slate-200"
+                                : "text-rose-700 dark:text-rose-400"
+                            }`}
+                          >
+                            {t.tx_type === "INCOME"
+                              ? "+"
+                              : t.tx_type === "EXPENSE"
+                              ? "-"
+                              : ""}
+                            {maskRupiah(t.amount)}
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-3 shrink-0">
+                        <div className="flex items-center justify-end gap-2 sm:gap-3 shrink-0">
                           <div
-                            className={`font-bold text-sm tabular-nums ${
+                            className={`hidden sm:block font-bold text-sm tabular-nums whitespace-nowrap ${
                               t.tx_type === "INCOME"
                                 ? "text-emerald-700 dark:text-emerald-400"
                                 : t.tx_type === "TRANSFER"
@@ -2198,16 +2323,20 @@ export default function App() {
                             <button
                               onClick={() => openEditTxModal(t)}
                               title="Edit transaksi"
-                              className="p-2 rounded-xl glass-press glass-btn text-slate-500 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                              aria-label="Edit transaksi"
+                              className="h-8 px-2.5 sm:w-9 sm:h-9 sm:px-0 flex items-center justify-center gap-1 rounded-xl glass-press glass-btn text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
                             >
                               <Pencil className="w-3.5 h-3.5" />
+                              <span className="sm:hidden">Edit</span>
                             </button>
                             <button
                               onClick={() => handleDeleteTx(t.id)}
                               title="Hapus transaksi"
-                              className="p-2 rounded-xl glass-press glass-btn text-slate-500 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                              aria-label="Hapus transaksi"
+                              className="h-8 px-2.5 sm:w-9 sm:h-9 sm:px-0 flex items-center justify-center gap-1 rounded-xl glass-press glass-btn text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
+                              <span className="sm:hidden">Hapus</span>
                             </button>
                           </div>
                         </div>
@@ -2233,19 +2362,19 @@ export default function App() {
 
         {/* ==================== TAB 4: EXPORT LAPORAN KEUANGAN ==================== */}
         {activeTab === "export" && (
-          <div className="glass-card rounded-3xl p-6 sm:p-7 space-y-6">
+          <div className="glass-card rounded-3xl p-4 sm:p-7 space-y-5 sm:space-y-6">
             <div>
               <h2 className="text-lg font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
                 Export & Cetak Laporan Keuangan
               </h2>
-              <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-1">
                 Unduh seluruh catatan keuanganmu ({filteredTransactions.length} transaksi
                 aktif sesuai filter) ke format Excel/CSV atau cetak ke dokumen PDF. Fitur
                 ini bekerja penuh bahkan saat kamu sedang Offline!
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:gap-5">
               <div className="glass-inset rounded-2xl p-5 flex flex-col justify-between">
                 <div>
                   <div className="w-11 h-11 rounded-2xl glass-tile text-emerald-700 dark:text-emerald-400 flex items-center justify-center mb-3.5">
@@ -2267,7 +2396,7 @@ export default function App() {
                       categories
                     )
                   }
-                  className="mt-5 w-full py-2.5 px-4 rounded-2xl text-white font-semibold text-sm flex items-center justify-center gap-2 glass-press glass-btn-primary cursor-pointer"
+                  className="mt-5 w-full min-h-[44px] py-2.5 px-4 rounded-2xl text-white font-semibold text-sm flex items-center justify-center gap-2 glass-press glass-btn-primary cursor-pointer"
                 >
                   <Download className="w-4 h-4" />
                   Download File Excel (.CSV)
@@ -2296,7 +2425,7 @@ export default function App() {
                       categories
                     )
                   }
-                  className="mt-5 w-full py-2.5 px-4 rounded-2xl glass-press glass-btn text-[#0B0E14] dark:text-[#F4F6FA] font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                  className="mt-5 w-full min-h-[44px] py-2.5 px-4 rounded-2xl glass-press glass-btn text-[#0B0E14] dark:text-[#F4F6FA] font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
                 >
                   <Printer className="w-4 h-4" />
                   Cetak / Simpan PDF
@@ -2424,7 +2553,8 @@ export default function App() {
       {txModalOpen && (
         <div
           onClick={() => setTxModalOpen(false)}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center p-4"
+          style={{ paddingTop: "calc(var(--safe-top) + 12px)", paddingBottom: "calc(var(--safe-bottom) + 12px)" }}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center px-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -2461,7 +2591,7 @@ export default function App() {
                         setTxCategoryId(firstCat?.id || "");
                       }
                     }}
-                    className={`py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    className={`py-2 rounded-xl text-xs font-bold transition-[background-color,color,box-shadow] cursor-pointer ${
                       txType === typeKey
                         ? "glass-tile text-[#111318] dark:text-white"
                         : "text-slate-500 dark:text-slate-400"
@@ -2596,25 +2726,27 @@ export default function App() {
       {walletModalOpen && (
         <div
           onClick={() => setWalletModalOpen(false)}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center p-4"
+          style={{ paddingTop: "calc(var(--safe-top) + 12px)", paddingBottom: "calc(var(--safe-bottom) + 12px)" }}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center px-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="modal-enter glass-modal rounded-3xl w-full max-w-lg max-h-[90dvh] flex flex-col overflow-hidden"
+            className="modal-enter glass-modal rounded-3xl w-full max-w-lg max-h-[88dvh] flex flex-col overflow-hidden"
           >
-            <div className="flex items-center justify-between px-6 py-4 border-b glass-divider shrink-0">
+            <div className="flex items-center justify-between px-4 sm:px-6 py-4 border-b glass-divider shrink-0">
               <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] text-base">
                 {editingWallet ? "Edit Dompet & Koreksi Saldo" : "Tambah Dompet Baru"}
               </h3>
               <button
                 onClick={() => setWalletModalOpen(false)}
-                className="p-2 rounded-xl glass-press glass-btn text-slate-500 hover:text-[#0B0E14] dark:hover:text-white cursor-pointer"
+                aria-label="Tutup modal dompet"
+                className="w-9 h-9 flex items-center justify-center rounded-xl glass-press glass-btn text-slate-500 hover:text-[#0B0E14] dark:hover:text-white cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveWallet} className="overflow-y-auto p-6 space-y-4">
+            <form onSubmit={handleSaveWallet} className="overflow-y-auto p-4 sm:p-6 space-y-4">
               {/* Pratinjau Mini Kartu Dompet */}
               {(() => {
                 const previewBrand = resolveWalletBrand({
@@ -2645,18 +2777,18 @@ export default function App() {
 
               {/* Picker Brand Bank / Bank Digital / E-Wallet / Tunai */}
               <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
                   <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
                     Pilih Icon Bank / E-Wallet
                   </label>
-                  <div className="relative w-44">
-                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                  <div className="relative w-full sm:w-44">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
                       placeholder="Cari BCA, DANA..."
                       value={walletBrandSearch}
                       onChange={(e) => setWalletBrandSearch(e.target.value)}
-                      className="w-full pl-7 pr-2.5 py-1.5 rounded-xl glass-inset text-xs text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                      className="w-full pl-8 pr-2.5 py-2 rounded-xl glass-inset text-xs text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
                     />
                   </div>
                 </div>
@@ -2678,7 +2810,7 @@ export default function App() {
                                 key={brand.id}
                                 type="button"
                                 onClick={() => handleSelectWalletBrand(brand)}
-                                className={`p-2 rounded-xl flex flex-col items-center gap-1 transition-all cursor-pointer ${
+                                className={`p-2 rounded-xl flex flex-col items-center gap-1 transition-[background-color,box-shadow] cursor-pointer ${
                                   selected
                                     ? "glass-tile ring-2 ring-blue-600 dark:ring-blue-500"
                                     : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
@@ -2776,11 +2908,12 @@ export default function App() {
       {categoryModalOpen && (
         <div
           onClick={() => setCategoryModalOpen(false)}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center p-4"
+          style={{ paddingTop: "calc(var(--safe-top) + 12px)", paddingBottom: "calc(var(--safe-bottom) + 12px)" }}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center px-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="modal-enter glass-modal rounded-3xl w-full max-w-md max-h-[85vh] flex flex-col overflow-hidden"
+            className="modal-enter glass-modal rounded-3xl w-full max-w-md max-h-[85dvh] flex flex-col overflow-hidden"
           >
             <div className="flex items-center justify-between px-6 py-4 border-b glass-divider">
               <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] text-base">
@@ -2819,7 +2952,7 @@ export default function App() {
                 </select>
               </div>
 
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   {COLOR_SWATCHES.map((swatch) => (
                     <button
@@ -2925,11 +3058,12 @@ export default function App() {
       {profileModalOpen && (
         <div
           onClick={() => setProfileModalOpen(false)}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center p-4"
+          style={{ paddingTop: "calc(var(--safe-top) + 12px)", paddingBottom: "calc(var(--safe-bottom) + 12px)" }}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center px-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="modal-enter glass-modal rounded-3xl w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden"
+            className="modal-enter glass-modal rounded-3xl w-full max-w-md max-h-[88dvh] flex flex-col overflow-hidden"
           >
             <div className="flex items-center justify-between px-6 py-4 border-b glass-divider shrink-0">
               <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] text-base">
@@ -3082,7 +3216,7 @@ export default function App() {
                           setUiStyle(t.id);
                           showToast(`Tema ${t.name} aktif`);
                         }}
-                        className={`glass-press rounded-2xl p-2 text-left transition-all cursor-pointer border ${
+                        className={`glass-press rounded-2xl p-2 text-left transition-[border-color,box-shadow,background-color] cursor-pointer border ${
                           selected
                             ? "border-blue-500 ring-2 ring-blue-500/35 bg-slate-100/80 dark:bg-white/[0.09]"
                             : "border-slate-200/80 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/25 bg-slate-50/60 dark:bg-white/[0.03]"

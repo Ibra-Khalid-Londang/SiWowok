@@ -80,7 +80,8 @@ export function GlassDock<T extends string>({
   return (
     <nav
       aria-label="Navigasi utama"
-      className="glass-dock-root md:hidden fixed bottom-0 inset-x-0 z-30 px-3 pb-[calc(env(safe-area-inset-bottom)+8px)] pointer-events-none"
+      style={{ paddingBottom: "calc(var(--safe-bottom) + 8px)" }}
+      className="glass-dock-root md:hidden fixed bottom-0 inset-x-0 z-30 px-3 pointer-events-none"
     >
       {/* Standard optical curved-notch floating dock */}
       <div
@@ -147,16 +148,13 @@ export function GlassDock<T extends string>({
                   isActive ? "is-active" : ""
                 }`}
               >
-                <span className={isActive ? "opacity-0 scale-75 transition-all duration-150" : "opacity-90 transition-all duration-150"}>
+                <span className={isActive ? "opacity-0 scale-75 transition-[opacity,transform] duration-150" : "opacity-90 transition-[opacity,transform] duration-150"}>
                   {item.icon}
                 </span>
               </button>
             );
           })}
         </div>
-
-        {/* Subtle iOS home indicator */}
-        <div className="glass-dock-home absolute left-1/2 bottom-[7px] -translate-x-1/2 w-[108px] h-[3.5px] rounded-full pointer-events-none" />
       </div>
 
       {/* Ultra-compact fallback for smartwatches (<= 280px) */}

@@ -7,6 +7,8 @@
    ============================================================================ */
 
 :root {
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--android-safe-top, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--android-safe-bottom, 0px));
   --canvas-bg: #BDD8FF;
   --text-primary: #0B0E14;
   --text-secondary: #1E293B;
@@ -294,6 +296,7 @@ html.dark[data-style="violet"] {
   html {
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior: none;
+    overflow-x: clip;
     background-color: var(--canvas-bg);
     color-scheme: light;
   }
@@ -307,9 +310,16 @@ html.dark[data-style="violet"] {
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
     overscroll-behavior: none;
+    overflow-x: clip;
     background-color: var(--canvas-bg);
     color: var(--text-primary);
     caret-color: var(--accent-solid);
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
   }
 
   ::selection {
@@ -476,6 +486,10 @@ html.dark[data-style="violet"] {
 
 .glass-divider {
   border-color: var(--divider);
+}
+
+.app-header-safe {
+  padding-top: calc(var(--safe-top) + 4px);
 }
 
 .glass-header {
@@ -661,10 +675,6 @@ html.dark[data-style="violet"] {
   color: var(--dock-icon);
 }
 
-.glass-dock-home {
-  background: var(--dock-home-bar);
-}
-
 /* ==================== ANIMATIONS ==================== */
 @keyframes modalEnter {
   from {
@@ -770,7 +780,7 @@ html.dark[data-style="violet"] {
     overflow-x: hidden !important;
   }
   .glass-dock-root {
-    padding: 0 6px calc(env(safe-area-inset-bottom) + 4px) !important;
+    padding: 0 6px calc(var(--safe-bottom) + 4px) !important;
   }
   .glass-dock-inner {
     display: none !important;
@@ -781,11 +791,13 @@ html.dark[data-style="violet"] {
     height: 2.35rem !important;
     gap: 0.35rem !important;
   }
-  header .w-9.h-9 {
+  header .w-9.h-9,
+  header .w-10.h-10 {
     width: 1.75rem !important;
     height: 1.75rem !important;
   }
-  header .h-9 {
+  header .h-9,
+  header .h-10 {
     height: 1.75rem !important;
     padding-left: 0.45rem !important;
     padding-right: 0.45rem !important;

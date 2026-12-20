@@ -178,6 +178,84 @@ jobs:
                   print("build.gradle.kts had no usesCleartextTraffic=false placeholder to replace")
           PY
 
+      - name: Patch MainActivity.kt for Android edge-to-edge WindowInsets
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import textwrap
+
+          matches = list(Path("frontend/src-tauri/gen/android/app/src/main/java").rglob("MainActivity.kt"))
+          if not matches:
+              raise SystemExit("ERROR: MainActivity.kt not found under gen/android")
+
+          main_act = matches[0]
+          rel_parts = main_act.relative_to("frontend/src-tauri/gen/android/app/src/main/java").parent.parts
+          pkg_name = ".".join(rel_parts)
+
+          kotlin_src = textwrap.dedent(f"""\
+              package {pkg_name}
+
+              import android.os.Bundle
+              import android.os.Handler
+              import android.os.Looper
+              import android.view.View
+              import android.view.ViewGroup
+              import android.webkit.WebView
+              import androidx.activity.enableEdgeToEdge
+              import androidx.core.view.ViewCompat
+              import androidx.core.view.WindowInsetsCompat
+
+              class MainActivity : TauriActivity() {{
+                  private var topInsetDp: Int = 0
+                  private var bottomInsetDp: Int = 0
+
+                  private fun findWebView(view: View?): WebView? {{
+                      if (view is WebView) return view
+                      if (view is ViewGroup) {{
+                          for (i in 0 until view.childCount) {{
+                              val found = findWebView(view.getChildAt(i))
+                              if (found != null) return found
+                          }}
+                      }}
+                      return null
+                  }}
+
+                  private fun pushSafeAreaInsets() {{
+                      val wv = findWebView(findViewById(android.R.id.content)) ?: return
+                      val js = "document.documentElement.style.setProperty('--android-safe-top','${{topInsetDp}}px');document.documentElement.style.setProperty('--android-safe-bottom','${{bottomInsetDp}}px');"
+                      wv.post {{
+                          wv.evaluateJavascript(js, null)
+                      }}
+                  }}
+
+                  override fun onCreate(savedInstanceState: Bundle?) {{
+                      enableEdgeToEdge()
+                      super.onCreate(savedInstanceState)
+
+                      val rootView = findViewById<View>(android.R.id.content)
+                      val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                      ViewCompat.setOnApplyWindowInsetsListener(rootView) {{ _, insets ->
+                          val bars = insets.getInsets(
+                              WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
+                          )
+                          topInsetDp = (bars.top / density).toInt()
+                          bottomInsetDp = (bars.bottom / density).toInt()
+                          pushSafeAreaInsets()
+                          insets
+                      }}
+
+                      val handler = Handler(Looper.getMainLooper())
+                      handler.postDelayed({{ pushSafeAreaInsets() }}, 400L)
+                      handler.postDelayed({{ pushSafeAreaInsets() }}, 1200L)
+                  }}
+              }}
+          """)
+          main_act.write_text(kotlin_src, encoding="utf-8")
+          print(f"=== Patched {main_act} ===")
+          print(main_act.read_text(encoding="utf-8"))
+          PY
+
       - name: Build Android ARM64 release APK
         working-directory: frontend
         env:
