@@ -478,7 +478,7 @@ export async function uploadReceiptToWowok(file: File, caption: string) {
   });
 }
 
-export const APP_VERSION = "1.0.3";
+export const APP_VERSION = "1.0.4";
 
 export interface AppVersionInfo {
   ok: boolean;
