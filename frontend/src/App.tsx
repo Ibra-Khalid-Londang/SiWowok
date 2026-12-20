@@ -1,0 +1,3110 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowLeftRight,
+  ArrowUpRight,
+  ArrowDownLeft,
+  Camera,
+  CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  CloudOff,
+  Download,
+  Eye,
+  EyeOff,
+  FileSpreadsheet,
+  History,
+  LogOut,
+  MessageSquareText,
+  Moon,
+  Pencil,
+  Plus,
+  Printer,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldCheck,
+  Smartphone,
+  Star,
+  Sun,
+  Tag,
+  Trash2,
+  Wallet as WalletIcon,
+  Wifi,
+  X,
+} from "lucide-react";
+import {
+  clearSession,
+  createCategory,
+  createNewWallet,
+  createTransactionOfflineFirst,
+  deleteCategory,
+  deleteTransactionOfflineFirst,
+  deleteWallet,
+  fetchChatHistory,
+  fetchSyncVersion,
+  getSavedToken,
+  getSavedUser,
+  requestOtp,
+  saveSession,
+  sendWowokChat,
+  sendWowokConfirm,
+  setDefaultWallet,
+  syncWithServer,
+  updateTransactionOfflineFirst,
+  updateUserProfile,
+  updateWallet,
+  uploadReceiptToWowok,
+  verifyOtp,
+} from "./api";
+import {
+  exportTransactionsToCsv,
+  exportTransactionsToPrintablePdf,
+} from "./exportReport";
+import { formatRupiah, localDb } from "./offlineDb";
+import { GlassDock } from "./GlassDock";
+import { triggerGlassRipple, updateGlassGlare } from "./touchFx";
+import {
+  WALLET_BRANDS,
+  WALLET_GROUP_LABELS,
+  WalletBrandBadge,
+  resolveWalletBrand,
+  type WalletBrand,
+  type WalletBrandGroup,
+} from "./walletBrands";
+import type {
+  Category,
+  ChatMessage,
+  QuickAction,
+  Transaction,
+  TxType,
+  UserProfile,
+  Wallet,
+} from "./types";
+
+type ActiveTab = "dashboard" | "chat" | "transactions" | "export";
+type UiStyle = "aurora" | "clean" | "violet";
+
+const THEME_OPTIONS: {
+  id: UiStyle;
+  name: string;
+  desc: string;
+  lightBg: string;
+  darkBg: string;
+  lightCard: string;
+  darkCard: string;
+  lightAccent: string;
+  darkAccent: string;
+  themeColorLight: string;
+  themeColorDark: string;
+}[] = [
+  {
+    id: "aurora",
+    name: "Crystal Glass",
+    desc: "Gradasi kaca",
+    lightBg: "linear-gradient(135deg, #B8DBFF 0%, #D4C5FF 50%, #F6C8E8 100%)",
+    darkBg: "radial-gradient(circle at 80% 20%, #1D4ED8 0%, #0B1120 62%, #06070B 100%)",
+    lightCard: "rgba(255, 255, 255, 0.56)",
+    darkCard: "rgba(255, 255, 255, 0.14)",
+    lightAccent: "#1E3A8A",
+    darkAccent: "#3B82F6",
+    themeColorLight: "#BDD8FF",
+    themeColorDark: "#06070B",
+  },
+  {
+    id: "clean",
+    name: "Clean Minimal",
+    desc: "Bersih & tenang",
+    lightBg: "linear-gradient(180deg, #F6F8FB 0%, #E8EDF4 100%)",
+    darkBg: "#0B0D12",
+    lightCard: "#FFFFFF",
+    darkCard: "#181D28",
+    lightAccent: "#0F172A",
+    darkAccent: "#3B82F6",
+    themeColorLight: "#F2F4F8",
+    themeColorDark: "#0B0D12",
+  },
+  {
+    id: "violet",
+    name: "Velvet Violet",
+    desc: "Ungu elegan",
+    lightBg: "linear-gradient(135deg, #EDE9FE 0%, #DDD6FE 48%, #FCE7F3 100%)",
+    darkBg: "radial-gradient(circle at 80% 20%, #6D28D9 0%, #170C2B 62%, #08060F 100%)",
+    lightCard: "rgba(255, 255, 255, 0.58)",
+    darkCard: "rgba(255, 255, 255, 0.13)",
+    lightAccent: "#6D28D9",
+    darkAccent: "#8B5CF6",
+    themeColorLight: "#E6DEFF",
+    themeColorDark: "#08060F",
+  },
+];
+
+const VALID_STYLES = new Set<UiStyle>(["aurora", "clean", "violet"]);
+
+const COLOR_SWATCHES = [
+  "#111318", // Obsidian
+  "#2563EB", // Cobalt
+  "#059669", // Emerald
+  "#D97706", // Amber
+  "#DC2626", // Crimson
+  "#7C3AED", // Violet
+];
+
+function shiftYearMonth(ym: string, deltaMonths: number): string {
+  const [y, m] = ym.split("-").map(Number);
+  const dt = new Date(y, m - 1 + deltaMonths, 1);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function formatMonthLabel(ym: string): string {
+  const [y, m] = ym.split("-").map(Number);
+  const dt = new Date(y, m - 1, 1);
+  return dt.toLocaleDateString("id-ID", { month: "short", year: "numeric" });
+}
+
+function getGreeting(): string {
+  const h = new Date().getHours();
+  if (h < 11) return "Selamat pagi";
+  if (h < 15) return "Selamat siang";
+  if (h < 18) return "Selamat sore";
+  return "Selamat malam";
+}
+
+function formatWalletTypeLabel(t: string): string {
+  if (t === "BANK") return "Rekening Bank";
+  if (t === "EWALLET") return "E-Wallet";
+  if (t === "CASH") return "Tunai";
+  return t;
+}
+
+const WALLET_GROUP_ORDER: WalletBrandGroup[] = ["BANK", "DIGITAL", "EWALLET", "CASH"];
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Gagal membaca file gambar"));
+    reader.onload = () => resolve(String(reader.result));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderFormattedText(text: string) {
+  return text.split("\n").map((line, lineIdx) => {
+    const parts = line.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
+    return (
+      <p key={lineIdx} className={lineIdx > 0 ? "mt-1.5" : ""}>
+        {parts.map((part, i) => {
+          if (part.startsWith("**") && part.endsWith("**")) {
+            return (
+              <strong key={i} className="font-semibold">
+                {part.slice(2, -2)}
+              </strong>
+            );
+          }
+          if (part.startsWith("*") && part.endsWith("*")) {
+            return (
+              <em key={i} className="italic opacity-90">
+                {part.slice(1, -1)}
+              </em>
+            );
+          }
+          return <React.Fragment key={i}>{part}</React.Fragment>;
+        })}
+      </p>
+    );
+  });
+}
+
+export default function App() {
+  const [token, setToken] = useState<string | null>(() => getSavedToken());
+  const [user, setUser] = useState<UserProfile | null>(() => getSavedUser());
+  const [activeTab, setActiveTab] = useState<ActiveTab>("dashboard");
+
+  // Dark Mode Default (Titanium Obsidian Smoked Glass; tersimpan di localStorage)
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    const saved = localStorage.getItem("wowok_theme");
+    return saved === null ? true : saved === "dark";
+  });
+
+  // 3 Gaya Tema Tampilan (tersimpan di localStorage, jalan offline)
+  const [uiStyle, setUiStyle] = useState<UiStyle>(() => {
+    const saved = localStorage.getItem("wowok_style") as UiStyle | null;
+    return saved && VALID_STYLES.has(saved) ? saved : "aurora";
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", darkMode);
+    document.documentElement.dataset.style = uiStyle;
+    localStorage.setItem("wowok_theme", darkMode ? "dark" : "light");
+    localStorage.setItem("wowok_style", uiStyle);
+    const activeTheme = THEME_OPTIONS.find((t) => t.id === uiStyle) || THEME_OPTIONS[0];
+    const metaColor = darkMode ? activeTheme.themeColorDark : activeTheme.themeColorLight;
+    document.querySelectorAll('meta[name="theme-color"]').forEach((el) => {
+      el.setAttribute("content", metaColor);
+    });
+  }, [darkMode, uiStyle]);
+
+  // Sembunyikan / tampilkan nominal saldo (privasi publik)
+  const [hideBalance, setHideBalance] = useState<boolean>(() => {
+    return localStorage.getItem("wowok_hide_balance") === "1";
+  });
+
+  useEffect(() => {
+    localStorage.setItem("wowok_hide_balance", hideBalance ? "1" : "0");
+  }, [hideBalance]);
+
+  const maskRupiah = useCallback(
+    (amount: number) => (hideBalance ? "Rp ••••••" : formatRupiah(amount)),
+    [hideBalance]
+  );
+
+  // Status Jaringan & Offline Sync
+  const [isOnline, setIsOnline] = useState<boolean>(() => navigator.onLine);
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const lastVersionRef = useRef<string | null>(null);
+
+  // Data Lokal (IndexedDB - bekerja 100% saat Offline!)
+  const [wallets, setWallets] = useState<Wallet[]>([]);
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+
+  // State Auth WA + OTP
+  const [phoneInput, setPhoneInput] = useState("");
+  const [nameInput, setNameInput] = useState("");
+  const [otpInput, setOtpInput] = useState("");
+  const [otpStep, setOtpStep] = useState<"PHONE" | "OTP">("PHONE");
+  const [devOtpHint, setDevOtpHint] = useState<string | null>(null);
+  const [otpWaDelivered, setOtpWaDelivered] = useState<boolean | null>(null);
+  const [otpStatusMsg, setOtpStatusMsg] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // State Modal Tambah/Edit Transaksi Manual (Jalan Offline & Online)
+  const [txModalOpen, setTxModalOpen] = useState(false);
+  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [txType, setTxType] = useState<TxType>("EXPENSE");
+  const [txAmount, setTxAmount] = useState("");
+  const [txDesc, setTxDesc] = useState("");
+  const [txWalletId, setTxWalletId] = useState("");
+  const [txTargetWalletId, setTxTargetWalletId] = useState("");
+  const [txCategoryId, setTxCategoryId] = useState("");
+  const [txDate, setTxDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // State Modal Tambah / Edit Dompet
+  const [walletModalOpen, setWalletModalOpen] = useState(false);
+  const [editingWallet, setEditingWallet] = useState<Wallet | null>(null);
+  const [newWalletName, setNewWalletName] = useState("");
+  const [newWalletType, setNewWalletType] = useState("BANK");
+  const [newWalletBalance, setNewWalletBalance] = useState("0");
+  const [newWalletIcon, setNewWalletIcon] = useState("bca");
+  const [newWalletColor, setNewWalletColor] = useState("#0066AE");
+  const [newWalletDefault, setNewWalletDefault] = useState(false);
+  const [walletBrandSearch, setWalletBrandSearch] = useState("");
+  const [walletError, setWalletError] = useState<string | null>(null);
+
+  // UX Skalabel 7+ Dompet: Default 4 dompet + Show More/Hide + Filter + Bottom Sheet
+  const [walletsExpanded, setWalletsExpanded] = useState(false);
+  const [walletTypeFilter, setWalletTypeFilter] = useState<"ALL" | "BANK" | "EWALLET" | "CASH">("ALL");
+  const [activeWalletSheet, setActiveWalletSheet] = useState<Wallet | null>(null);
+
+  // State Modal Kelola Kategori Custom
+  const [categoryModalOpen, setCategoryModalOpen] = useState(false);
+  const [newCatName, setNewCatName] = useState("");
+  const [newCatKind, setNewCatKind] = useState<"EXPENSE" | "INCOME">("EXPENSE");
+  const [newCatColor, setNewCatColor] = useState(COLOR_SWATCHES[1]);
+  const [categoryError, setCategoryError] = useState<string | null>(null);
+
+  // State Modal Profil Saya & Foto Avatar
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [profileName, setProfileName] = useState("");
+  const [profileDefaultWallet, setProfileDefaultWallet] = useState("");
+  const [profileAvatarDraft, setProfileAvatarDraft] = useState<string | null>(null);
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Filter Riwayat Transaksi & Pemilih Bulan Dashboard
+  const [selectedMonth, setSelectedMonth] = useState<string>(() =>
+    new Date().toISOString().slice(0, 7)
+  );
+  const [searchQuery, setSearchQuery] = useState("");
+  const [filterWallet, setFilterWallet] = useState("ALL");
+  const [filterType, setFilterType] = useState("ALL");
+
+  // Notifikasi Toast Ringan
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 2600);
+  }, []);
+
+  // State Chat Wowok (Khusus Online + Paginasi Anti-Crash)
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [hasMoreChat, setHasMoreChat] = useState(false);
+  const [loadingMoreChat, setLoadingMoreChat] = useState(false);
+  const [quickActions, setQuickActions] = useState<QuickAction[]>([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatLoading, setChatLoading] = useState(false);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const chatBottomRef = useRef<HTMLDivElement | null>(null);
+
+  // Paginasi Riwayat Transaksi Anti-Lemot
+  const [visibleTxLimit, setVisibleTxLimit] = useState(50);
+
+  const reloadLocalData = useCallback(async () => {
+    const [w, c, t, outboxCount] = await Promise.all([
+      localDb.wallets.toArray(),
+      localDb.categories.toArray(),
+      localDb.transactions.orderBy("tx_date").reverse().toArray(),
+      localDb.outbox.count(),
+    ]);
+    setWallets(w);
+    setCategories(c);
+    setTransactions(t);
+    setPendingSyncCount(outboxCount);
+  }, []);
+
+  const triggerSync = useCallback(async () => {
+    if (!getSavedToken()) return;
+    setIsSyncing(true);
+    try {
+      const res = await syncWithServer();
+      setIsOnline(navigator.onLine && res.online);
+      if (res.user) {
+        setUser(res.user);
+      }
+      await reloadLocalData();
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [reloadLocalData]);
+
+  const loadChat = useCallback(async () => {
+    if (!getSavedToken() || !navigator.onLine) return;
+    try {
+      const hist = await fetchChatHistory(undefined, 40);
+      setChatMessages(hist.messages);
+      setHasMoreChat(Boolean(hist.has_more));
+      setQuickActions(hist.quick_actions);
+      setGeminiConfigured(hist.gemini_configured);
+    } catch {
+      // Abaikan jika tiba-tiba offline
+    }
+  }, []);
+
+  const loadOlderChat = useCallback(async () => {
+    if (!getSavedToken() || !navigator.onLine || loadingMoreChat || chatMessages.length === 0) {
+      return;
+    }
+    setLoadingMoreChat(true);
+    try {
+      const oldestTs = chatMessages[0].created_at;
+      const hist = await fetchChatHistory(oldestTs, 40);
+      setChatMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        const older = hist.messages.filter((m) => !seen.has(m.id));
+        return [...older, ...prev];
+      });
+      setHasMoreChat(Boolean(hist.has_more));
+    } catch {
+      // Abaikan error sementara
+    } finally {
+      setLoadingMoreChat(false);
+    }
+  }, [chatMessages, loadingMoreChat]);
+
+  useEffect(() => {
+    if (token) {
+      reloadLocalData().then(() => triggerSync());
+      loadChat();
+      fetchSyncVersion().then((v) => {
+        if (v !== null) lastVersionRef.current = v;
+      });
+    }
+  }, [token, reloadLocalData, triggerSync, loadChat]);
+
+  // Real-Time Auto-Sync Polling (tiap 3 detik saat online & tab aktif)
+  useEffect(() => {
+    if (!token || !isOnline) return;
+    const intervalId = window.setInterval(async () => {
+      if (document.visibilityState !== "visible") return;
+      const ver = await fetchSyncVersion();
+      if (ver === null) return;
+      if (lastVersionRef.current === null) {
+        lastVersionRef.current = ver;
+        return;
+      }
+      if (ver !== lastVersionRef.current) {
+        lastVersionRef.current = ver;
+        await triggerSync();
+        await loadChat();
+      }
+    }, 3000);
+    return () => window.clearInterval(intervalId);
+  }, [token, isOnline, triggerSync, loadChat]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      triggerSync();
+      loadChat();
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [triggerSync, loadChat]);
+
+  useEffect(() => {
+    if (activeTab === "chat") {
+      chatBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    }
+  }, [chatMessages, activeTab]);
+
+  // Tutup modal / bottom sheet dengan tombol Escape
+  useEffect(() => {
+    if (!txModalOpen && !walletModalOpen && !categoryModalOpen && !profileModalOpen && !activeWalletSheet) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setTxModalOpen(false);
+        setWalletModalOpen(false);
+        setCategoryModalOpen(false);
+        setProfileModalOpen(false);
+        setActiveWalletSheet(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [txModalOpen, walletModalOpen, categoryModalOpen, profileModalOpen, activeWalletSheet]);
+
+  // Handler Login WA OTP
+  const handleRequestOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      const res = await requestOtp(phoneInput);
+      setPhoneInput(res.phone_number);
+      setOtpStep("OTP");
+      setOtpWaDelivered(
+        typeof res.wa_delivered === "boolean" ? res.wa_delivered : null
+      );
+      setOtpStatusMsg(res.message || null);
+      if (res.dev_otp_code) {
+        setDevOtpHint(res.dev_otp_code);
+        setOtpInput(res.dev_otp_code);
+      }
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Gagal meminta kode OTP");
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthLoading(true);
+    try {
+      const res = await verifyOtp(phoneInput, otpInput, nameInput || undefined);
+      saveSession(res.token, res.user);
+      setToken(res.token);
+      setUser(res.user);
+      setOtpStep("PHONE");
+      setDevOtpHint(null);
+      lastVersionRef.current = null;
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Verifikasi OTP gagal");
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await clearSession();
+    setToken(null);
+    setUser(null);
+    setWallets([]);
+    setCategories([]);
+    setTransactions([]);
+    setChatMessages([]);
+    lastVersionRef.current = null;
+  };
+
+  // Hitungan Ringkasan Keuangan (sesuai bulan yang dipilih)
+  const totalBalance = useMemo(
+    () => wallets.reduce((sum, w) => sum + w.balance, 0),
+    [wallets]
+  );
+  const monthlyIncome = useMemo(
+    () =>
+      transactions
+        .filter((t) => t.tx_type === "INCOME" && t.tx_date.startsWith(selectedMonth))
+        .reduce((sum, t) => sum + t.amount, 0),
+    [transactions, selectedMonth]
+  );
+  const monthlyExpense = useMemo(
+    () =>
+      transactions
+        .filter((t) => t.tx_type === "EXPENSE" && t.tx_date.startsWith(selectedMonth))
+        .reduce((sum, t) => sum + t.amount, 0),
+    [transactions, selectedMonth]
+  );
+
+  const monthlyNetFlow = monthlyIncome - monthlyExpense;
+  const totalFlow = monthlyIncome + monthlyExpense;
+  const incomeRatioPct = totalFlow > 0 ? Math.round((monthlyIncome / totalFlow) * 100) : 0;
+
+  const walletMap = useMemo(() => new Map(wallets.map((w) => [w.id, w])), [wallets]);
+  const categoryMap = useMemo(
+    () => new Map(categories.map((c) => [c.id, c])),
+    [categories]
+  );
+
+  const expenseBreakdown = useMemo(() => {
+    const totals = new Map<string, { name: string; color: string; amount: number }>();
+    for (const t of transactions) {
+      if (t.tx_type !== "EXPENSE" || !t.tx_date.startsWith(selectedMonth)) continue;
+      const cat = t.category_id ? categoryMap.get(t.category_id) : null;
+      const key = cat?.id || "__other__";
+      const prev = totals.get(key) || {
+        name: cat?.name || "Lainnya",
+        color: cat?.color || "#64748b",
+        amount: 0,
+      };
+      prev.amount += t.amount;
+      totals.set(key, prev);
+    }
+    return Array.from(totals.values())
+      .sort((a, b) => b.amount - a.amount)
+      .slice(0, 5);
+  }, [transactions, selectedMonth, categoryMap]);
+
+  const filteredWalletBrands = useMemo(() => {
+    const q = walletBrandSearch.trim().toLowerCase();
+    if (!q) return WALLET_BRANDS;
+    return WALLET_BRANDS.filter(
+      (b) =>
+        b.label.toLowerCase().includes(q) ||
+        b.shortName.toLowerCase().includes(q) ||
+        b.keywords.some((kw) => kw.includes(q))
+    );
+  }, [walletBrandSearch]);
+
+  const filteredTransactions = useMemo(() => {
+    return transactions.filter((t) => {
+      if (
+        filterWallet !== "ALL" &&
+        t.wallet_id !== filterWallet &&
+        t.target_wallet_id !== filterWallet
+      ) {
+        return false;
+      }
+      if (filterType !== "ALL" && t.tx_type !== filterType) {
+        return false;
+      }
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase();
+        const catName =
+          (t.category_id && categoryMap.get(t.category_id)?.name.toLowerCase()) || "";
+        if (!t.description.toLowerCase().includes(q) && !catName.includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [transactions, filterWallet, filterType, searchQuery, categoryMap]);
+
+  useEffect(() => {
+    setVisibleTxLimit(50);
+  }, [searchQuery, filterWallet, filterType]);
+
+  const displayedTransactions = useMemo(
+    () => filteredTransactions.slice(0, visibleTxLimit),
+    [filteredTransactions, visibleTxLimit]
+  );
+
+  // Buka modal tambah/edit transaksi manual
+  const openCreateTxModal = (presetType: TxType = "EXPENSE") => {
+    setEditingTx(null);
+    setTxType(presetType);
+    setTxAmount("");
+    setTxDesc("");
+    const defWid = user?.default_wallet_id || wallets[0]?.id || "";
+    setTxWalletId(defWid);
+    const otherWallet = wallets.find((w) => w.id !== defWid)?.id || "";
+    setTxTargetWalletId(otherWallet);
+    const matchingCat = categories.find(
+      (c) => c.kind === (presetType === "INCOME" ? "INCOME" : "EXPENSE")
+    );
+    setTxCategoryId(matchingCat?.id || "");
+    setTxDate(new Date().toISOString().slice(0, 10));
+    setFormError(null);
+    setTxModalOpen(true);
+  };
+
+  const openEditTxModal = (tx: Transaction) => {
+    setEditingTx(tx);
+    setTxType(tx.tx_type);
+    setTxAmount(String(tx.amount));
+    setTxDesc(tx.description);
+    setTxWalletId(tx.wallet_id);
+    setTxTargetWalletId(tx.target_wallet_id || "");
+    setTxCategoryId(tx.category_id || "");
+    setTxDate(tx.tx_date.slice(0, 10));
+    setFormError(null);
+    setTxModalOpen(true);
+  };
+
+  const handleSaveTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFormError(null);
+    if (!user) return;
+
+    const cleanAmount = Number(txAmount.replace(/[^0-9]/g, ""));
+    if (!cleanAmount || cleanAmount <= 0) {
+      setFormError("Masukkan nominal Rupiah lebih dari 0");
+      return;
+    }
+    if (!txWalletId) {
+      setFormError("Pilih dompet terlebih dahulu");
+      return;
+    }
+    if (txType === "TRANSFER" && (!txTargetWalletId || txTargetWalletId === txWalletId)) {
+      setFormError("Pilih dompet tujuan yang berbeda dari dompet asal");
+      return;
+    }
+
+    const isoDate = `${txDate}T${new Date().toISOString().slice(11)}`;
+
+    if (editingTx) {
+      await updateTransactionOfflineFirst(editingTx.id, {
+        wallet_id: txWalletId,
+        target_wallet_id: txType === "TRANSFER" ? txTargetWalletId : null,
+        category_id: txType === "TRANSFER" ? null : txCategoryId || null,
+        tx_type: txType,
+        amount: cleanAmount,
+        description: txDesc.trim() || (txType === "TRANSFER" ? "Pindah Saldo" : "Transaksi"),
+        tx_date: isoDate,
+      });
+    } else {
+      await createTransactionOfflineFirst({
+        user_id: user.id,
+        wallet_id: txWalletId,
+        target_wallet_id: txType === "TRANSFER" ? txTargetWalletId : null,
+        category_id: txType === "TRANSFER" ? null : txCategoryId || null,
+        tx_type: txType,
+        amount: cleanAmount,
+        description: txDesc.trim() || (txType === "TRANSFER" ? "Pindah Saldo" : "Transaksi"),
+        tx_date: isoDate,
+      });
+    }
+
+    setTxModalOpen(false);
+    await reloadLocalData();
+    showToast(editingTx ? "Transaksi diperbarui" : "Transaksi tersimpan");
+  };
+
+  const handleDeleteTx = async (txId: string) => {
+    const confirmed = window.confirm("Hapus catatan transaksi ini? Saldo dompet akan dikembalikan otomatis.");
+    if (!confirmed) return;
+    await deleteTransactionOfflineFirst(txId);
+    await reloadLocalData();
+    showToast("Transaksi dihapus");
+  };
+
+  // Handler Dompet (Create / Edit + Sesuaikan Saldo / Delete)
+  const openCreateWalletModal = () => {
+    setEditingWallet(null);
+    const defaultBrand = WALLET_BRANDS[0];
+    setNewWalletName(defaultBrand.suggestedName);
+    setNewWalletType(defaultBrand.walletType);
+    setNewWalletBalance("0");
+    setNewWalletIcon(defaultBrand.id);
+    setNewWalletColor(defaultBrand.primaryColor);
+    setNewWalletDefault(false);
+    setWalletBrandSearch("");
+    setWalletError(null);
+    setWalletModalOpen(true);
+  };
+
+  const openEditWalletModal = (w: Wallet) => {
+    const resolved = resolveWalletBrand(w);
+    setEditingWallet(w);
+    setNewWalletName(w.name);
+    setNewWalletType(w.wallet_type);
+    setNewWalletBalance(String(w.balance));
+    setNewWalletIcon(resolved.id);
+    setNewWalletColor(w.color || resolved.primaryColor);
+    setNewWalletDefault(user?.default_wallet_id === w.id);
+    setWalletBrandSearch("");
+    setWalletError(null);
+    setWalletModalOpen(true);
+  };
+
+  const handleSelectWalletBrand = (brand: WalletBrand) => {
+    setNewWalletIcon(brand.id);
+    setNewWalletColor(brand.primaryColor);
+    setNewWalletType(brand.walletType);
+    if (!editingWallet) {
+      setNewWalletName(brand.suggestedName);
+    }
+  };
+
+  const handleSaveWallet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setWalletError(null);
+    if (!newWalletName.trim()) {
+      setWalletError("Nama dompet tidak boleh kosong");
+      return;
+    }
+    const parsedBal = Number(newWalletBalance.replace(/[^0-9-]/g, ""));
+    const finalBal = Number.isNaN(parsedBal) ? 0 : parsedBal;
+
+    try {
+      if (editingWallet) {
+        await updateWallet(editingWallet.id, {
+          name: newWalletName.trim(),
+          wallet_type: newWalletType,
+          balance: finalBal,
+          icon: newWalletIcon,
+          color: newWalletColor,
+          set_as_default: newWalletDefault,
+        });
+      } else {
+        await createNewWallet({
+          name: newWalletName.trim(),
+          wallet_type: newWalletType,
+          initial_balance: finalBal,
+          icon: newWalletIcon,
+          color: newWalletColor,
+          set_as_default: newWalletDefault,
+        });
+      }
+      setWalletModalOpen(false);
+      await reloadLocalData();
+      setUser(getSavedUser());
+      showToast(editingWallet ? "Dompet diperbarui" : "Dompet baru ditambahkan");
+    } catch (err) {
+      setWalletError(err instanceof Error ? err.message : "Gagal menyimpan dompet");
+    }
+  };
+
+  const handleDeleteWallet = async (w: Wallet) => {
+    if (!isOnline || wallets.length <= 1) return;
+    const confirmed = window.confirm(
+      `Hapus dompet "${w.name}"? Riwayat transaksi lama tetap tersimpan.`
+    );
+    if (!confirmed) return;
+    try {
+      await deleteWallet(w.id);
+      await reloadLocalData();
+      setUser(getSavedUser());
+      showToast(`Dompet "${w.name}" dihapus`);
+    } catch (err) {
+      window.alert(err instanceof Error ? err.message : "Gagal menghapus dompet");
+    }
+  };
+
+  const handleSetDefaultWallet = async (wid: string) => {
+    if (!isOnline) return;
+    const updatedUser = await setDefaultWallet(wid);
+    setUser(updatedUser);
+  };
+
+  // Handler Kelola Kategori Custom
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCategoryError(null);
+    if (!newCatName.trim()) {
+      setCategoryError("Nama kategori tidak boleh kosong");
+      return;
+    }
+    try {
+      await createCategory({
+        name: newCatName.trim(),
+        kind: newCatKind,
+        color: newCatColor,
+      });
+      setNewCatName("");
+      await reloadLocalData();
+      showToast("Kategori baru ditambahkan");
+    } catch (err) {
+      setCategoryError(err instanceof Error ? err.message : "Gagal menambah kategori");
+    }
+  };
+
+  const handleDeleteCategory = async (cat: Category) => {
+    if (!isOnline) return;
+    const confirmed = window.confirm(`Hapus kategori "${cat.name}"?`);
+    if (!confirmed) return;
+    try {
+      await deleteCategory(cat.id);
+      await reloadLocalData();
+      showToast(`Kategori "${cat.name}" dihapus`);
+    } catch (err) {
+      setCategoryError(err instanceof Error ? err.message : "Gagal menghapus kategori");
+    }
+  };
+
+  // Handler Profil & Edit Foto Avatar
+  const openProfileModal = () => {
+    if (!user) return;
+    setProfileName(user.name || "");
+    setProfileDefaultWallet(user.default_wallet_id || wallets[0]?.id || "");
+    setProfileAvatarDraft(user.avatar_url || null);
+    setProfileError(null);
+    setProfileModalOpen(true);
+  };
+
+  const handleAvatarFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setProfileError(null);
+    if (file.size > 5 * 1024 * 1024) {
+      setProfileError("Ukuran foto maksimal 5 MB");
+      return;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      setProfileAvatarDraft(dataUrl);
+    } catch (err) {
+      setProfileError(
+        err instanceof Error ? err.message : "Gagal memproses foto profil"
+      );
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !isOnline) return;
+    setProfileError(null);
+    const trimmedName = profileName.trim();
+    if (!trimmedName) {
+      setProfileError("Nama panggilan tidak boleh kosong");
+      return;
+    }
+    setProfileSaving(true);
+    try {
+      const updated = await updateUserProfile({
+        name: trimmedName,
+        default_wallet_id: profileDefaultWallet || undefined,
+        avatar_url: profileAvatarDraft ?? "",
+      });
+      setUser(updated);
+      setProfileModalOpen(false);
+      showToast("Profil berhasil disimpan");
+    } catch (err) {
+      setProfileError(err instanceof Error ? err.message : "Gagal menyimpan profil");
+    } finally {
+      setProfileSaving(false);
+    }
+  };
+
+  // Handler Chat dengan Wowok
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text || !isOnline || chatLoading) return;
+
+    const tempUserMsg: ChatMessage = {
+      id: `temp-${Date.now()}`,
+      channel: "APP",
+      sender: "USER",
+      message: text,
+      created_at: new Date().toISOString(),
+    };
+    setChatMessages((prev) => [...prev, tempUserMsg]);
+    setChatInput("");
+    setChatLoading(true);
+
+    try {
+      const res = await sendWowokChat(text);
+      setQuickActions(res.quick_actions);
+      await loadChat();
+      await reloadLocalData();
+    } catch (err) {
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `err-${Date.now()}`,
+          channel: "APP",
+          sender: "WOWOK",
+          message:
+            err instanceof Error
+              ? `Waduh koneksi ke otak Wowok terputus: ${err.message}`
+              : "Gagal mengirim pesan ke Wowok.",
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    } finally {
+      setChatLoading(false);
+    }
+  };
+
+  const handleQuickAction = async (actionId: string) => {
+    if (!isOnline || chatLoading) return;
+    setChatLoading(true);
+    try {
+      const res = await sendWowokConfirm(actionId);
+      setQuickActions(res.quick_actions);
+      await loadChat();
+      await reloadLocalData();
+    } finally {
+      setChatLoading(false);
+    }
+  };
+
+  const handleReceiptSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !isOnline || chatLoading) return;
+
+    setChatMessages((prev) => [
+      ...prev,
+      {
+        id: `temp-img-${Date.now()}`,
+        channel: "APP",
+        sender: "USER",
+        message: `📷 Mengirim foto struk (${file.name}) — langsung dihapus setelah dibaca...`,
+        created_at: new Date().toISOString(),
+      },
+    ]);
+    setChatLoading(true);
+
+    try {
+      const res = await uploadReceiptToWowok(file, chatInput);
+      setChatInput("");
+      setQuickActions(res.result.quick_actions);
+      await loadChat();
+      await reloadLocalData();
+    } catch (err) {
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          id: `err-img-${Date.now()}`,
+          channel: "APP",
+          sender: "WOWOK",
+          message:
+            err instanceof Error ? err.message : "Gagal membaca foto struk.",
+          created_at: new Date().toISOString(),
+        },
+      ]);
+    } finally {
+      setChatLoading(false);
+    }
+  };
+
+  // ==================== LAYAR LOGIN LIQUID GLASS ====================
+  if (!token || !user) {
+    return (
+      <div className="min-h-dvh relative flex items-center justify-center p-5">
+        <div className="glass-ambient-bg" aria-hidden="true" />
+        <div className="glass-grain-layer" aria-hidden="true" />
+        <div
+          onPointerMove={updateGlassGlare}
+          className="glass-card glass-glare relative z-10 w-full max-w-md rounded-3xl p-7 sm:p-9"
+        >
+          <div className="flex items-center justify-between mb-7">
+            <div className="flex items-center gap-3.5">
+              <div className="w-12 h-12 rounded-2xl glass-btn-primary flex items-center justify-center font-extrabold text-xl tracking-tight">
+                W
+              </div>
+              <div>
+                <h1 className="text-xl font-extrabold tracking-tight text-[#0B0E14] dark:text-[#F4F6FA]">
+                  Wowok
+                </h1>
+                <p className="text-xs text-slate-600 dark:text-slate-300/80">
+                  Dompet & Bendahara Pribadi di Web, HP & WA
+                </p>
+              </div>
+            </div>
+            <button
+              onPointerDown={triggerGlassRipple}
+              onClick={() => setDarkMode((d) => !d)}
+              title={darkMode ? "Mode Terang" : "Mode Gelap"}
+              className="glass-press glass-btn p-2.5 rounded-xl text-slate-700 dark:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+
+          {otpStep === "PHONE" ? (
+            <form onSubmit={handleRequestOtp} className="space-y-5">
+              <div>
+                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">
+                  Nomor WhatsApp
+                </label>
+                <div className="relative">
+                  <Smartphone className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+                  <input
+                    type="tel"
+                    required
+                    placeholder="Contoh: 081234567890"
+                    value={phoneInput}
+                    onChange={(e) => setPhoneInput(e.target.value)}
+                    className="w-full pl-10 pr-4 py-3 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  />
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
+                  Nomor ini otomatis menghubungkan aplikasi dengan chat WhatsApp Wowok.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">
+                  Nama Panggilan (Opsional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Misal: Bos Ibra"
+                  value={nameInput}
+                  onChange={(e) => setNameInput(e.target.value)}
+                  className="w-full px-4 py-3 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                />
+              </div>
+
+              {authError && (
+                <div className="p-3 rounded-2xl glass-inset text-sm font-medium text-rose-700 dark:text-rose-400">
+                  {authError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3 px-4 rounded-2xl text-white font-semibold glass-press glass-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
+              >
+                {authLoading ? "Mengirim Kode OTP..." : "Kirim Kode OTP WhatsApp"}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleVerifyOtp} className="space-y-5">
+              <div className="p-4 rounded-2xl glass-inset text-sm text-slate-700 dark:text-slate-300">
+                {otpWaDelivered === false ? (
+                  <div className="text-amber-800 dark:text-amber-300 font-medium">
+                    ⚠️ Bot WA sedang gagal mengirim OTP ke nomor{" "}
+                    <strong>+{phoneInput}</strong> — pastikan nomor WA benar atau coba
+                    kirim ulang.
+                  </div>
+                ) : (
+                  <>
+                    Kode OTP 6 digit telah dikirim untuk nomor{" "}
+                    <strong className="text-[#0B0E14] dark:text-[#F4F6FA]">
+                      +{phoneInput}
+                    </strong>
+                    .
+                    {otpStatusMsg && (
+                      <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                        {otpStatusMsg}
+                      </div>
+                    )}
+                  </>
+                )}
+                {devOtpHint && (
+                  <div className="mt-2.5 pt-2.5 border-t glass-divider text-[#111318] dark:text-blue-300 font-medium">
+                    🔧 Mode Lokal Dev — Kode OTP:{" "}
+                    <span className="font-mono font-bold tabular-nums tracking-wider">
+                      {devOtpHint}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">
+                  Masukkan 6 Digit OTP
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  required
+                  value={otpInput}
+                  onChange={(e) => setOtpInput(e.target.value)}
+                  className="w-full px-4 py-3 text-center tracking-widest font-mono text-xl tabular-nums rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                />
+              </div>
+
+              {authError && (
+                <div className="p-3 rounded-2xl glass-inset text-sm font-medium text-rose-700 dark:text-rose-400">
+                  {authError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={authLoading}
+                className="w-full py-3 px-4 rounded-2xl text-white font-semibold glass-press glass-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
+              >
+                {authLoading ? "Memverifikasi..." : "Masuk ke Dompet Wowok"}
+              </button>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  disabled={authLoading}
+                  onClick={() => handleRequestOtp()}
+                  className="w-full py-2.5 rounded-2xl glass-press glass-btn text-sm font-medium text-blue-600 dark:text-blue-400 cursor-pointer disabled:opacity-50"
+                >
+                  Kirim Ulang OTP
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOtpStep("PHONE");
+                    setAuthError(null);
+                    setOtpWaDelivered(null);
+                    setOtpStatusMsg(null);
+                  }}
+                  className="w-full py-2.5 rounded-2xl glass-press glass-btn text-sm font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                >
+                  Ganti Nomor WA
+                </button>
+              </div>
+            </form>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const expenseCategories = categories.filter((c) => c.kind === "EXPENSE");
+  const incomeCategories = categories.filter((c) => c.kind === "INCOME");
+
+  // Urutkan dompet: dompet utama di posisi pertama, lalu filter tipe & Show More/Hide
+  const sortedWallets = [...wallets].sort((a, b) => {
+    const aDef = user.default_wallet_id === a.id ? -1 : 0;
+    const bDef = user.default_wallet_id === b.id ? -1 : 0;
+    return aDef - bDef;
+  });
+  const filteredWallets = sortedWallets.filter(
+    (w) => walletTypeFilter === "ALL" || w.wallet_type === walletTypeFilter
+  );
+  const shownWallets = walletsExpanded ? filteredWallets : filteredWallets.slice(0, 4);
+  const hiddenWalletCount = Math.max(0, filteredWallets.length - 4);
+  const bankWalletCount = wallets.filter((w) => w.wallet_type === "BANK").length;
+  const ewalletCount = wallets.filter((w) => w.wallet_type === "EWALLET").length;
+  const cashWalletCount = wallets.filter((w) => w.wallet_type === "CASH").length;
+
+  const dockItems = [
+    { key: "dashboard" as ActiveTab, label: "Beranda", icon: <WalletIcon className="w-5 h-5" /> },
+    { key: "chat" as ActiveTab, label: "Wowok AI", icon: <MessageSquareText className="w-5 h-5" /> },
+    { key: "transactions" as ActiveTab, label: "Riwayat", icon: <History className="w-5 h-5" /> },
+    { key: "export" as ActiveTab, label: "Laporan", icon: <Download className="w-5 h-5" /> },
+  ];
+
+  // ==================== LAYAR UTAMA: BENTO LIQUID GLASSMORPHISM ====================
+  return (
+    <div className="min-h-dvh relative text-[#0B0E14] dark:text-[#F4F6FA] flex flex-col pb-28 md:pb-8">
+      {/* Lapisan cahaya optik & film grain tetap di belakang kaca */}
+      <div className="glass-ambient-bg" aria-hidden="true" />
+      <div className="glass-grain-layer" aria-hidden="true" />
+
+      {/* Top Header Kaca Tipis (Mobile tenang tanpa tombol Logout terbuka) */}
+      <header className="glass-header sticky top-0 z-20 pt-[env(safe-area-inset-top)]">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-[58px] md:h-[64px] flex items-center justify-between gap-3">
+          <button
+            type="button"
+            onPointerDown={triggerGlassRipple}
+            onClick={openProfileModal}
+            title="Profil, Kelola Kategori & Keluar"
+            className="glass-press flex items-center gap-2.5 min-w-0 text-left rounded-full pr-2.5 py-0.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+          >
+            {user.avatar_url ? (
+              <img
+                src={user.avatar_url}
+                alt={user.name}
+                className="w-9 h-9 rounded-full object-cover ring-1 ring-white/40 shadow-sm shrink-0"
+              />
+            ) : (
+              <div className="w-9 h-9 rounded-full glass-btn-primary font-extrabold text-sm flex items-center justify-center shrink-0">
+                <span className="md:hidden">{(user.name || "W").slice(0, 1).toUpperCase()}</span>
+                <span className="hidden md:inline">W</span>
+              </div>
+            )}
+            <div className="min-w-0 watch-hide">
+              <div className="font-bold text-sm text-[#0B0E14] dark:text-[#F4F6FA] leading-tight truncate">
+                <span className="md:hidden">Halo, {user.name}</span>
+                <span className="hidden md:inline">Wowok</span>
+              </div>
+              <div className="hidden md:block text-[11px] text-slate-600 dark:text-slate-300/75 truncate">
+                {user.name}
+              </div>
+            </div>
+          </button>
+
+          {/* Navigasi Desktop (Single-Line Liquid Glass Pill Track) */}
+          <nav className="hidden md:flex items-center gap-1 p-1 rounded-2xl glass-inset shrink-0">
+            {(
+              [
+                ["dashboard", "Beranda"],
+                ["chat", "Wowok AI"],
+                ["transactions", "Riwayat"],
+                ["export", "Laporan"],
+              ] as [ActiveTab, string][]
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                onPointerDown={triggerGlassRipple}
+                onClick={() => setActiveTab(key)}
+                className={`glass-press whitespace-nowrap px-4 py-1.5 rounded-xl text-sm font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                  activeTab === key
+                    ? "glass-active-pill text-[#0B0E14] dark:text-white"
+                    : "text-slate-600 dark:text-slate-300/75 hover:text-[#0B0E14] dark:hover:text-white"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+
+          {/* Kanan: Live Sync Dot/Pill + Dark/Light Toggle (+ Avatar Desktop) */}
+          <div className="flex items-center gap-2 shrink-0">
+            {isOnline ? (
+              <button
+                onPointerDown={triggerGlassRipple}
+                onClick={triggerSync}
+                title="Live Sync aktif — ketuk untuk refresh"
+                className="glass-press glass-btn h-9 px-2.5 sm:px-3 rounded-xl flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              >
+                {isSyncing ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+                  </span>
+                )}
+                <span className="hidden sm:inline">
+                  {pendingSyncCount > 0 ? `Sync (${pendingSyncCount})` : "Live Sync"}
+                </span>
+              </button>
+            ) : (
+              <div className="glass-btn h-9 px-2.5 sm:px-3 rounded-xl flex items-center gap-1.5 text-amber-700 dark:text-amber-300 text-xs font-semibold">
+                <CloudOff className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  Offline{pendingSyncCount > 0 ? ` (${pendingSyncCount})` : ""}
+                </span>
+              </div>
+            )}
+
+            <button
+              onPointerDown={triggerGlassRipple}
+              onClick={() => setDarkMode((d) => !d)}
+              title={darkMode ? "Beralih ke Mode Terang" : "Beralih ke Mode Gelap"}
+              className="glass-press glass-btn w-9 h-9 rounded-xl flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+
+            <button
+              type="button"
+              onPointerDown={triggerGlassRipple}
+              onClick={openProfileModal}
+              title="Pengaturan Akun & Keluar"
+              className="hidden md:flex glass-press glass-btn w-9 h-9 rounded-xl items-center justify-center text-xs font-extrabold text-[#0B0E14] dark:text-white cursor-pointer overflow-hidden"
+            >
+              {user.avatar_url ? (
+                <img src={user.avatar_url} alt={user.name} className="w-full h-full object-cover" />
+              ) : (
+                (user.name || "W").slice(0, 2).toUpperCase()
+              )}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Konten Utama */}
+      <main className="relative z-10 flex-1 max-w-6xl w-full mx-auto p-4 sm:p-6">
+        {!isOnline && (
+          <div className="watch-hide mb-4 px-4 py-3 rounded-2xl glass-card border-amber-400/40 bg-amber-500/10 text-amber-900 dark:text-amber-200 text-xs sm:text-sm">
+            <strong>Mode Offline aktif.</strong> Catatan manual tetap tersimpan aman dan
+            otomatis tersinkron begitu internet menyala.
+          </div>
+        )}
+
+        {/* ==================== TAB 1: DASHBOARD BENTO LIQUID GLASS ==================== */}
+        {activeTab === "dashboard" && (
+          <div className="space-y-3.5 sm:space-y-5">
+            {/* BARIS 1 BENTO: HERO SALDO (7) + AKSI CEPAT & ARUS KAS (5) */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-5">
+              {/* Hero Balance Glass Card */}
+              <div
+                onPointerMove={updateGlassGlare}
+                className="lg:col-span-7 glass-hero rounded-[24px] p-5 sm:p-7 flex flex-col justify-between"
+              >
+                <div className="relative flex items-center justify-between gap-2 watch-hero-top">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-600 dark:text-slate-300/85">
+                    <span>Total Saldo</span>
+                    <button
+                      type="button"
+                      onPointerDown={triggerGlassRipple}
+                      onClick={() => setHideBalance((h) => !h)}
+                      title={hideBalance ? "Tampilkan saldo" : "Sembunyikan saldo"}
+                      aria-label={hideBalance ? "Tampilkan saldo" : "Sembunyikan saldo"}
+                      className="glass-press w-6 h-6 rounded-lg glass-inset flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      {hideBalance ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+
+                  <div className="inline-flex items-center gap-1 px-1.5 py-1 rounded-full glass-inset text-xs font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMonth((m) => shiftYearMonth(m, -1))}
+                      title="Bulan sebelumnya"
+                      className="p-0.5 rounded-full text-slate-600 dark:text-slate-300 hover:text-blue-500 cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="px-2 tabular-nums whitespace-nowrap text-[11px] font-bold">
+                      {formatMonthLabel(selectedMonth)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedMonth((m) => shiftYearMonth(m, 1))}
+                      title="Bulan berikutnya"
+                      className="p-0.5 rounded-full text-slate-600 dark:text-slate-300 hover:text-blue-500 cursor-pointer"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="relative mt-2.5 mb-3 text-[2.05rem] sm:text-[2.65rem] font-extrabold tracking-[-0.03em] leading-[1.08] tabular-nums text-[#0B0E14] dark:text-white watch-balance">
+                  {maskRupiah(totalBalance)}
+                </div>
+
+                {totalFlow > 0 ? (
+                  <div className="relative space-y-2">
+                    <div className="hidden lg:flex flex-wrap items-center gap-2 text-xs font-semibold tabular-nums">
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-inset">
+                        <ArrowDownLeft className="w-3.5 h-3.5 text-emerald-500" />
+                        Masuk: {maskRupiah(monthlyIncome)}
+                      </span>
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full glass-inset">
+                        <ArrowUpRight className="w-3.5 h-3.5 text-rose-500" />
+                        Keluar: {maskRupiah(monthlyExpense)}
+                      </span>
+                      <span className="inline-flex items-center px-2.5 py-1 rounded-full glass-inset text-blue-600 dark:text-blue-300">
+                        Selisih: {monthlyNetFlow >= 0 ? "+" : "-"}
+                        {hideBalance ? "Rp ••••••" : formatRupiah(Math.abs(monthlyNetFlow))}
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full glass-inset overflow-hidden flex">
+                      <div
+                        className="h-full transition-all duration-300"
+                        style={{ width: `${incomeRatioPct}%`, background: "var(--accent-solid)" }}
+                      />
+                      <div
+                        className="h-full bg-slate-400/70 dark:bg-white/30 transition-all duration-300"
+                        style={{ width: `${100 - incomeRatioPct}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="relative text-[11.5px] font-medium text-slate-600 dark:text-slate-300/70">
+                    {wallets.length} dompet aktif &bull; siap mencatat transaksi bulan {formatMonthLabel(selectedMonth)}
+                  </div>
+                )}
+              </div>
+
+              {/* Mobile Asymmetric Micro-Bento Row (Arus Kas + 2x2 Aksi Cepat) */}
+              <div className="grid grid-cols-12 gap-3 lg:hidden watch-stack">
+                <div
+                  onPointerMove={updateGlassGlare}
+                  className="col-span-5 glass-card glass-glare rounded-[20px] p-3.5 flex flex-col justify-between gap-2.5 watch-flow-row"
+                >
+                  <div>
+                    <div className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-300/75 flex items-center gap-1">
+                      <ArrowDownLeft className="w-3 h-3 text-emerald-500" /> Masuk
+                    </div>
+                    <div className="text-sm font-extrabold tabular-nums mt-0.5 truncate">
+                      {maskRupiah(monthlyIncome)}
+                    </div>
+                  </div>
+                  <div className="h-px w-full bg-black/[0.07] dark:bg-white/[0.09]" />
+                  <div>
+                    <div className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-300/75 flex items-center gap-1">
+                      <ArrowUpRight className="w-3 h-3 text-rose-500" /> Keluar
+                    </div>
+                    <div className="text-sm font-extrabold tabular-nums mt-0.5 truncate">
+                      {maskRupiah(monthlyExpense)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="col-span-7 glass-card rounded-[20px] p-2.5 grid grid-cols-2 gap-2">
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => openCreateTxModal("EXPENSE")}
+                    className="glass-press glass-tile rounded-[14px] py-2 px-1 flex flex-col items-center justify-center gap-1 text-[10.5px] font-bold cursor-pointer"
+                  >
+                    <span className="w-7 h-7 rounded-xl glass-inset flex items-center justify-center text-rose-500 dark:text-rose-400">
+                      <ArrowUpRight className="w-4 h-4" />
+                    </span>
+                    Keluar
+                  </button>
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => openCreateTxModal("INCOME")}
+                    className="glass-press glass-tile rounded-[14px] py-2 px-1 flex flex-col items-center justify-center gap-1 text-[10.5px] font-bold cursor-pointer"
+                  >
+                    <span className="w-7 h-7 rounded-xl glass-inset flex items-center justify-center text-emerald-600 dark:text-emerald-400">
+                      <ArrowDownLeft className="w-4 h-4" />
+                    </span>
+                    Masuk
+                  </button>
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => openCreateTxModal("TRANSFER")}
+                    className="glass-press glass-tile rounded-[14px] py-2 px-1 flex flex-col items-center justify-center gap-1 text-[10.5px] font-bold cursor-pointer"
+                  >
+                    <span className="w-7 h-7 rounded-xl glass-inset flex items-center justify-center text-slate-700 dark:text-slate-200">
+                      <ArrowLeftRight className="w-4 h-4" />
+                    </span>
+                    Transfer
+                  </button>
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => setActiveTab("chat")}
+                    className="glass-press glass-btn-primary rounded-[14px] py-2 px-1 flex flex-col items-center justify-center gap-1 text-[10.5px] font-bold cursor-pointer"
+                  >
+                    <span className="w-7 h-7 rounded-xl bg-white/20 flex items-center justify-center text-white">
+                      <MessageSquareText className="w-4 h-4" />
+                    </span>
+                    Wowok AI
+                  </button>
+                </div>
+              </div>
+
+              {/* Desktop Side Bento Tile (Aksi Cepat + Ringkasan Arus Kas) */}
+              <div
+                onPointerMove={updateGlassGlare}
+                className="hidden lg:flex lg:col-span-5 glass-card glass-glare rounded-[24px] p-6 flex-col justify-between gap-4"
+              >
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-bold text-[#0B0E14] dark:text-white">Aksi Cepat</h2>
+                  <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300/75 tabular-nums">
+                    {formatMonthLabel(selectedMonth)}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-4 gap-2.5">
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => openCreateTxModal("EXPENSE")}
+                    className="glass-press glass-tile rounded-2xl py-3.5 px-2 flex flex-col items-center justify-center gap-1.5 text-xs font-bold cursor-pointer"
+                  >
+                    <span className="w-8 h-8 rounded-xl glass-inset flex items-center justify-center text-rose-500 dark:text-rose-400">
+                      <ArrowUpRight className="w-4 h-4" />
+                    </span>
+                    Keluar
+                  </button>
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => openCreateTxModal("INCOME")}
+                    className="glass-press glass-tile rounded-2xl py-3.5 px-2 flex flex-col items-center justify-center gap-1.5 text-xs font-bold cursor-pointer"
+                  >
+                    <span className="w-8 h-8 rounded-xl glass-inset flex items-center justify-center text-emerald-600 dark:text-emerald-400">
+                      <ArrowDownLeft className="w-4 h-4" />
+                    </span>
+                    Masuk
+                  </button>
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => openCreateTxModal("TRANSFER")}
+                    className="glass-press glass-tile rounded-2xl py-3.5 px-2 flex flex-col items-center justify-center gap-1.5 text-xs font-bold cursor-pointer"
+                  >
+                    <span className="w-8 h-8 rounded-xl glass-inset flex items-center justify-center text-slate-700 dark:text-slate-200">
+                      <ArrowLeftRight className="w-4 h-4" />
+                    </span>
+                    Transfer
+                  </button>
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => setActiveTab("chat")}
+                    className="glass-press glass-btn-primary rounded-2xl py-3.5 px-2 flex flex-col items-center justify-center gap-1.5 text-xs font-bold cursor-pointer"
+                  >
+                    <span className="w-8 h-8 rounded-xl bg-white/20 flex items-center justify-center text-white">
+                      <MessageSquareText className="w-4 h-4" />
+                    </span>
+                    Wowok AI
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between pt-3 border-t glass-divider text-xs">
+                  <span className="text-slate-600 dark:text-slate-300/75 font-medium">
+                    {totalFlow > 0 ? "Rasio tersimpan bulan ini" : "Belum ada transaksi bulan ini"}
+                  </span>
+                  {totalFlow > 0 && (
+                    <strong className="tabular-nums text-blue-600 dark:text-blue-300">
+                      {monthlyIncome > 0
+                        ? `${Math.max(0, Math.round((monthlyNetFlow / monthlyIncome) * 100))}%`
+                        : "—"}
+                    </strong>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* BARIS 2 BENTO: DOMPET SAYA (SKALABEL 7+ DOMPET, SHOW MORE/HIDE, BOTTOM SHEET) */}
+            <section className="glass-card rounded-[24px] p-4 sm:p-6">
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h2 className="text-[15px] font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                  Dompet Saya{" "}
+                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 tabular-nums">
+                    ({wallets.length})
+                  </span>
+                </h2>
+                {isOnline && (
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={openCreateWalletModal}
+                    className="glass-press glass-btn px-3 py-1.5 rounded-xl text-xs font-bold text-blue-600 dark:text-blue-300 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Tambah
+                  </button>
+                )}
+              </div>
+
+              {(walletsExpanded || wallets.length > 4) && (
+                <div className={`${walletsExpanded ? "flex" : "hidden lg:flex"} flex-wrap items-center gap-1.5 mb-3`}>
+                  {(
+                    [
+                      ["ALL", `Semua (${wallets.length})`],
+                      ...(bankWalletCount > 0 ? [["BANK", `Bank (${bankWalletCount})`]] : []),
+                      ...(ewalletCount > 0 ? [["EWALLET", `E-Wallet (${ewalletCount})`]] : []),
+                      ...(cashWalletCount > 0 ? [["CASH", `Tunai (${cashWalletCount})`]] : []),
+                    ] as [typeof walletTypeFilter, string][]
+                  ).map(([k, lbl]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onPointerDown={triggerGlassRipple}
+                      onClick={() => setWalletTypeFilter(k)}
+                      className={`glass-press px-3 py-1 rounded-full text-[11px] font-semibold cursor-pointer ${
+                        walletTypeFilter === k
+                          ? "glass-btn-primary text-white"
+                          : "glass-inset text-slate-600 dark:text-slate-300"
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5 watch-single-col">
+                {shownWallets.map((w) => {
+                  const isDefault = user.default_wallet_id === w.id;
+                  const brand = resolveWalletBrand(w);
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onPointerDown={(e) => {
+                        triggerGlassRipple(e);
+                        updateGlassGlare(e);
+                      }}
+                      onPointerMove={updateGlassGlare}
+                      onClick={() => setActiveWalletSheet(w)}
+                      className="tile-reveal glass-press glass-tile glass-glare rounded-2xl p-3 sm:p-4 text-left flex flex-col justify-between gap-2.5 min-h-[88px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 watch-wallet-card"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <WalletBrandBadge brand={brand} size="sm" />
+                        {isDefault && (
+                          <span
+                            title="Dompet Utama WA"
+                            className="w-5 h-5 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-300 flex items-center justify-center shrink-0"
+                          >
+                            <Star className="w-2.5 h-2.5 fill-current" />
+                          </span>
+                        )}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate">
+                          {w.name}
+                        </div>
+                        <div
+                          className={`text-sm sm:text-[15px] font-extrabold tabular-nums tracking-tight mt-0.5 truncate ${
+                            w.balance < 0
+                              ? "text-rose-600 dark:text-rose-400"
+                              : "text-[#0B0E14] dark:text-white"
+                          }`}
+                        >
+                          {maskRupiah(w.balance)}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {filteredWallets.length > 4 && (
+                <button
+                  type="button"
+                  onPointerDown={triggerGlassRipple}
+                  onClick={() => {
+                    setWalletsExpanded((exp) => {
+                      if (exp) setWalletTypeFilter("ALL");
+                      return !exp;
+                    });
+                  }}
+                  className="glass-press glass-inset w-full mt-3 h-10 rounded-xl text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5 cursor-pointer hover:border-white/30"
+                >
+                  {walletsExpanded ? (
+                    <>
+                      Sembunyikan dompet <ChevronUp className="w-3.5 h-3.5" />
+                    </>
+                  ) : (
+                    <>
+                      Lihat {hiddenWalletCount} dompet lainnya ({filteredWallets.length}){" "}
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                </button>
+              )}
+            </section>
+
+            {/* BARIS 3 BENTO: TRANSAKSI TERAKHIR (7) + PENGELUARAN BULAN INI (5) */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-5">
+              <section className="lg:col-span-7 glass-card rounded-[24px] p-4 sm:p-6">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="text-[15px] font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                    Transaksi Terakhir
+                  </h2>
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => setActiveTab("transactions")}
+                    className="glass-press glass-btn px-3 py-1 rounded-xl text-xs font-semibold text-blue-600 dark:text-blue-300 cursor-pointer whitespace-nowrap"
+                  >
+                    Semua ({transactions.length})
+                  </button>
+                </div>
+
+                {transactions.length === 0 ? (
+                  <div className="py-8 px-4 rounded-2xl glass-inset text-center text-slate-600 dark:text-slate-300/75 text-xs sm:text-sm">
+                    Belum ada transaksi. Catat lewat chat{" "}
+                    <strong className="text-[#0B0E14] dark:text-white">Wowok AI</strong>{" "}
+                    atau tombol aksi cepat di atas.
+                  </div>
+                ) : (
+                  <div className="divide-y glass-divider">
+                    {transactions.slice(0, 6).map((t) => {
+                      const srcWallet = walletMap.get(t.wallet_id);
+                      const srcBrand = srcWallet
+                        ? resolveWalletBrand(srcWallet)
+                        : resolveWalletBrand({ name: "Dompet", wallet_type: "CASH" });
+                      const srcW = srcWallet?.name || "Dompet";
+                      const dstW =
+                        t.target_wallet_id && walletMap.get(t.target_wallet_id)?.name;
+                      const catObj = t.category_id ? categoryMap.get(t.category_id) : null;
+
+                      return (
+                        <div
+                          key={t.id}
+                          className="py-2.5 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0 flex items-center gap-3">
+                            <WalletBrandBadge brand={srcBrand} size="xs" />
+                            <div className="min-w-0">
+                              <div className="font-semibold text-[#0B0E14] dark:text-[#F4F6FA] text-[13px] truncate">
+                                {t.description || "Transaksi"}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                                {t.tx_date.slice(0, 10)} &bull;{" "}
+                                {t.tx_type === "TRANSFER"
+                                  ? `${srcW} → ${dstW || "Tujuan"}`
+                                  : `${catObj?.name || "Lainnya"} • ${srcW}`}
+                                {t.source === "OFFLINE_SYNC" && " • Offline"}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div
+                            className={`font-bold text-[13px] whitespace-nowrap tabular-nums shrink-0 ${
+                              t.tx_type === "INCOME"
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : t.tx_type === "TRANSFER"
+                                ? "text-slate-600 dark:text-slate-300"
+                                : "text-rose-600 dark:text-rose-400"
+                            }`}
+                          >
+                            {t.tx_type === "INCOME" ? "+" : t.tx_type === "EXPENSE" ? "-" : ""}
+                            {maskRupiah(t.amount)}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              <section className="lg:col-span-5 glass-card rounded-[24px] p-4 sm:p-6 flex flex-col">
+                <div className="flex items-center justify-between mb-3">
+                  <div>
+                    <h2 className="text-[15px] font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                      Pengeluaran Bulan Ini
+                    </h2>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                      {formatMonthLabel(selectedMonth)} &bull; {maskRupiah(monthlyExpense)}
+                    </p>
+                  </div>
+                </div>
+
+                {expenseBreakdown.length === 0 ? (
+                  <div className="flex-1 flex items-center justify-center py-8 px-4 rounded-2xl glass-inset text-center text-xs text-slate-500 dark:text-slate-400">
+                    Belum ada pengeluaran pada bulan {formatMonthLabel(selectedMonth)}.
+                  </div>
+                ) : (
+                  <div className="space-y-3.5">
+                    {expenseBreakdown.map((item) => {
+                      const pct =
+                        monthlyExpense > 0
+                          ? Math.max(4, Math.round((item.amount / monthlyExpense) * 100))
+                          : 0;
+                      const labelPct =
+                        monthlyExpense > 0
+                          ? Math.round((item.amount / monthlyExpense) * 100)
+                          : 0;
+                      return (
+                        <div key={item.name} className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="flex items-center gap-2 min-w-0 font-semibold text-slate-700 dark:text-slate-200">
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: item.color }}
+                              />
+                              <span className="truncate">{item.name}</span>
+                            </span>
+                            <span className="tabular-nums font-bold text-[#0B0E14] dark:text-white whitespace-nowrap">
+                              {maskRupiah(item.amount)}{" "}
+                              <span className="text-slate-500 dark:text-slate-400 font-medium">
+                                ({labelPct}%)
+                              </span>
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full glass-inset overflow-hidden">
+                            <div
+                              className="h-full rounded-full transition-all duration-300"
+                              style={{ width: `${pct}%`, backgroundColor: item.color }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== TAB 2: RUANG CHAT WOWOK ==================== */}
+        {activeTab === "chat" && (
+          <div className="glass-card rounded-3xl overflow-hidden flex flex-col h-[calc(100dvh-11.8rem)] md:h-[calc(100dvh-8.2rem)] min-h-[420px]">
+            <div className="px-5 py-4 border-b glass-divider flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-2xl text-white glass-press glass-btn-primary flex items-center justify-center font-extrabold">
+                  W
+                </div>
+                <div>
+                  <div className="font-bold text-sm text-[#0B0E14] dark:text-[#F4F6FA]">
+                    Wowok ("Wok") — Bendahara Cerewetmu
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>
+                      Khusus Keuangan • Foto Struk Langsung Dihapus{" "}
+                      {geminiConfigured ? "• Gemini Aktif" : "• Fast-Engine Aktif"}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {!isOnline ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                <div className="w-16 h-16 rounded-2xl glass-inset text-amber-700 dark:text-amber-400 flex items-center justify-center mb-4">
+                  <CloudOff className="w-8 h-8" />
+                </div>
+                <h3 className="text-lg font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                  Wowok Lagi Gak Ada Sinyal Internet Nih!
+                </h3>
+                <p className="text-sm text-slate-600 dark:text-slate-400 max-w-md mt-2">
+                  Chatbot AI Wowok butuh koneksi online supaya bisa diajak ngobrol &
+                  baca struk. Selama offline, kamu tetap bisa mencatat pemasukan atau
+                  pengeluaran secara manual dan datanya 100% aman!
+                </p>
+                <button
+                  onClick={() => openCreateTxModal("EXPENSE")}
+                  className="mt-5 px-5 py-2.5 rounded-2xl text-white font-semibold text-sm glass-press glass-btn-primary cursor-pointer"
+                >
+                  Catat Transaksi Manual (Offline)
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 glass-inset mx-3 mt-3 rounded-2xl">
+                  {hasMoreChat && (
+                    <div className="flex justify-center">
+                      <button
+                        type="button"
+                        disabled={loadingMoreChat}
+                        onClick={loadOlderChat}
+                        className="px-3.5 py-1.5 rounded-xl glass-press glass-btn text-xs font-semibold text-blue-600 dark:text-blue-400 cursor-pointer disabled:opacity-50"
+                      >
+                        {loadingMoreChat ? "Memuat..." : "Muat pesan sebelumnya"}
+                      </button>
+                    </div>
+                  )}
+                  {chatMessages.length === 0 && (
+                    <div className="glass-tile rounded-2xl p-4 text-sm text-slate-700 dark:text-slate-300">
+                      <p className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] mb-1">
+                        Halo {user.name}! Aku Wowok, asisten keuanganmu.
+                      </p>
+                      <p className="text-slate-600 dark:text-slate-400">
+                        Ketik aja uang masuk, pengeluaran, pindah saldo, atau tanya kondisi
+                        dompetmu dengan bahasa sehari-hari. Kalau ada yang salah tangkap,
+                        tinggal ralat aja lewat chat!
+                      </p>
+                    </div>
+                  )}
+
+                  {chatMessages.map((msg) => {
+                    const isUser = msg.sender === "USER";
+                    return (
+                      <div
+                        key={msg.id}
+                        className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+                      >
+                        <div
+                          className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                            isUser
+                              ? "text-white glass-press glass-btn-primary rounded-br-md"
+                              : "glass-tile text-[#111318] dark:text-slate-100 rounded-bl-md"
+                          }`}
+                        >
+                          {renderFormattedText(msg.message)}
+                          <div
+                            className={`text-[11px] mt-1 ${
+                              isUser
+                                ? "text-slate-400 dark:text-blue-100/80"
+                                : "text-slate-400 dark:text-slate-500"
+                            }`}
+                          >
+                            {msg.channel === "WA" ? "via WhatsApp • " : ""}
+                            {msg.created_at.slice(11, 16)}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {chatLoading && (
+                    <div className="flex justify-start">
+                      <div className="glass-tile rounded-2xl px-4 py-2.5 text-sm text-slate-500 dark:text-slate-400">
+                        Wowok lagi ngitungin angka dompetmu...
+                      </div>
+                    </div>
+                  )}
+                  <div ref={chatBottomRef} />
+                </div>
+
+                {quickActions.length > 0 && (
+                  <div className="px-4 pt-3 flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold text-[#111318] dark:text-blue-300 mr-1">
+                      Konfirmasi:
+                    </span>
+                    {quickActions.map((act) => (
+                      <button
+                        key={act.id}
+                        disabled={chatLoading}
+                        onClick={() => handleQuickAction(act.id)}
+                        className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                          act.style === "primary"
+                            ? "text-white glass-press glass-btn-primary"
+                            : act.style === "danger"
+                            ? "glass-press glass-btn text-rose-700 dark:text-rose-400"
+                            : "glass-press glass-btn text-slate-700 dark:text-slate-200"
+                        }`}
+                      >
+                        {act.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={handleSendChat}
+                  className="p-3.5 flex items-center gap-2.5"
+                >
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleReceiptSelected}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={chatLoading}
+                    onClick={() => fileInputRef.current?.click()}
+                    title="Kirim Foto Struk / QRIS (Langsung dihapus setelah dibaca)"
+                    className="p-3 rounded-2xl glass-press glass-btn text-slate-600 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer disabled:opacity-50"
+                  >
+                    <Camera className="w-5 h-5" />
+                  </button>
+
+                  <input
+                    type="text"
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    placeholder="Tulis transaksi atau tanya kondisi keuanganmu..."
+                    className="flex-1 px-4 py-3 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  />
+
+                  <button
+                    type="submit"
+                    disabled={chatLoading || !chatInput.trim()}
+                    className="px-4 py-3 rounded-2xl text-white font-semibold text-sm flex items-center gap-1.5 glass-press glass-btn-primary cursor-pointer disabled:opacity-50"
+                  >
+                    <Send className="w-4 h-4" />
+                    <span className="hidden sm:inline">Kirim</span>
+                  </button>
+                </form>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* ==================== TAB 3: RIWAYAT TRANSAKSI ==================== */}
+        {activeTab === "transactions" && (
+          <div className="space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-1">
+              <div>
+                <h2 className="text-lg font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                  Buku Riwayat Transaksi
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Bisa dicari, difilter, ditambah, dan diedit kapan saja meskipun tanpa
+                  internet.
+                </p>
+              </div>
+              <button
+                onClick={() => openCreateTxModal("EXPENSE")}
+                className="px-4 py-2.5 rounded-2xl text-white font-semibold text-sm flex items-center justify-center gap-1.5 glass-press glass-btn-primary cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                Tambah Transaksi
+              </button>
+            </div>
+
+            <div className="glass-card rounded-2xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+                <input
+                  type="text"
+                  placeholder="Cari transaksi atau kategori..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="w-full pl-10 pr-3 py-2.5 rounded-xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                />
+              </div>
+
+              <select
+                value={filterWallet}
+                onChange={(e) => setFilterWallet(e.target.value)}
+                className="px-3.5 py-2.5 rounded-xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+              >
+                <option value="ALL">Semua Dompet</option>
+                {wallets.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={filterType}
+                onChange={(e) => setFilterType(e.target.value)}
+                className="px-3.5 py-2.5 rounded-xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+              >
+                <option value="ALL">Semua Jenis Transaksi</option>
+                <option value="EXPENSE">Pengeluaran</option>
+                <option value="INCOME">Pemasukan</option>
+                <option value="TRANSFER">Pindah Saldo (Transfer)</option>
+              </select>
+            </div>
+
+            <div className="glass-card rounded-3xl overflow-hidden">
+              {filteredTransactions.length === 0 ? (
+                <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+                  Tidak ada transaksi yang cocok dengan filter ini.
+                </div>
+              ) : (
+                <div className="divide-y glass-divider">
+                  {displayedTransactions.map((t) => {
+                    const srcWallet = walletMap.get(t.wallet_id);
+                    const srcBrand = srcWallet
+                      ? resolveWalletBrand(srcWallet)
+                      : resolveWalletBrand({ name: "Dompet", wallet_type: "CASH" });
+                    const srcW = srcWallet?.name || "Dompet";
+                    const dstW =
+                      t.target_wallet_id && walletMap.get(t.target_wallet_id)?.name;
+                    const cat = t.category_id ? categoryMap.get(t.category_id)?.name : null;
+
+                    return (
+                      <div
+                        key={t.id}
+                        className="p-4 sm:px-6 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <WalletBrandBadge brand={srcBrand} size="sm" />
+
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm text-[#0B0E14] dark:text-[#F4F6FA] truncate">
+                              {t.description || "Transaksi"}
+                            </div>
+                            <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                              {t.tx_date.slice(0, 10)} &bull;{" "}
+                              {t.tx_type === "TRANSFER"
+                                ? `${srcW} → ${dstW || "-"}`
+                                : `${cat || "Lainnya"} • ${srcW}`}{" "}
+                              &bull; <span className="uppercase">{t.source}</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                          <div
+                            className={`font-bold text-sm tabular-nums ${
+                              t.tx_type === "INCOME"
+                                ? "text-emerald-700 dark:text-emerald-400"
+                                : t.tx_type === "TRANSFER"
+                                ? "text-slate-800 dark:text-slate-200"
+                                : "text-rose-700 dark:text-rose-400"
+                            }`}
+                          >
+                            {t.tx_type === "INCOME"
+                              ? "+"
+                              : t.tx_type === "EXPENSE"
+                              ? "-"
+                              : ""}
+                            {maskRupiah(t.amount)}
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              onClick={() => openEditTxModal(t)}
+                              title="Edit transaksi"
+                              className="p-2 rounded-xl glass-press glass-btn text-slate-500 dark:text-slate-300 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              onClick={() => handleDeleteTx(t.id)}
+                              title="Hapus transaksi"
+                              className="p-2 rounded-xl glass-press glass-btn text-slate-500 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {filteredTransactions.length > displayedTransactions.length && (
+                    <div className="p-4 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => setVisibleTxLimit((prev) => prev + 50)}
+                        className="px-4 py-2 rounded-xl glass-press glass-btn text-xs font-semibold text-blue-600 dark:text-blue-400 cursor-pointer"
+                      >
+                        Muat 50 transaksi lainnya ({filteredTransactions.length - displayedTransactions.length} tersisa)
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== TAB 4: EXPORT LAPORAN KEUANGAN ==================== */}
+        {activeTab === "export" && (
+          <div className="glass-card rounded-3xl p-6 sm:p-7 space-y-6">
+            <div>
+              <h2 className="text-lg font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                Export & Cetak Laporan Keuangan
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+                Unduh seluruh catatan keuanganmu ({filteredTransactions.length} transaksi
+                aktif sesuai filter) ke format Excel/CSV atau cetak ke dokumen PDF. Fitur
+                ini bekerja penuh bahkan saat kamu sedang Offline!
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
+              <div className="glass-inset rounded-2xl p-5 flex flex-col justify-between">
+                <div>
+                  <div className="w-11 h-11 rounded-2xl glass-tile text-emerald-700 dark:text-emerald-400 flex items-center justify-center mb-3.5">
+                    <FileSpreadsheet className="w-5 h-5" />
+                  </div>
+                  <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                    Unduh CSV / Microsoft Excel
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5">
+                    File CSV berformat UTF-8 BOM yang langsung rapi terpisah per kolom saat
+                    dibuka di Excel atau Google Sheets.
+                  </p>
+                </div>
+                <button
+                  onClick={() =>
+                    exportTransactionsToCsv(
+                      filteredTransactions,
+                      wallets,
+                      categories
+                    )
+                  }
+                  className="mt-5 w-full py-2.5 px-4 rounded-2xl text-white font-semibold text-sm flex items-center justify-center gap-2 glass-press glass-btn-primary cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  Download File Excel (.CSV)
+                </button>
+              </div>
+
+              <div className="glass-inset rounded-2xl p-5 flex flex-col justify-between">
+                <div>
+                  <div className="w-11 h-11 rounded-2xl glass-tile text-slate-800 dark:text-slate-200 flex items-center justify-center mb-3.5">
+                    <Printer className="w-5 h-5" />
+                  </div>
+                  <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                    Cetak / Simpan Laporan PDF
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5">
+                    Membuka lembar laporan pembukuan resmi lengkap dengan ringkasan saldo
+                    tiap dompet yang siap disimpan sebagai PDF.
+                  </p>
+                </div>
+                <button
+                  onClick={() =>
+                    exportTransactionsToPrintablePdf(
+                      user.name,
+                      filteredTransactions,
+                      wallets,
+                      categories
+                    )
+                  }
+                  className="mt-5 w-full py-2.5 px-4 rounded-2xl glass-press glass-btn text-[#0B0E14] dark:text-[#F4F6FA] font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" />
+                  Cetak / Simpan PDF
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Curved-Notch Floating Liquid Glass Dock untuk Mobile */}
+      <GlassDock activeTab={activeTab} onSelect={setActiveTab} items={dockItems} />
+
+      {/* ==================== BOTTOM SHEET AKSI DOMPET ==================== */}
+      {activeWalletSheet && (() => {
+        const w = activeWalletSheet;
+        const brand = resolveWalletBrand(w);
+        const isDefault = user.default_wallet_id === w.id;
+        return (
+          <div
+            onClick={() => setActiveWalletSheet(null)}
+            className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-end md:items-center justify-center p-3 sm:p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="sheet-enter glass-sheet w-full max-w-sm rounded-[26px] p-5 pb-[calc(env(safe-area-inset-bottom)+18px)] md:pb-5"
+            >
+              <div className="w-10 h-1 rounded-full bg-slate-400/40 mx-auto mb-4 md:hidden" />
+              <div className="flex items-center justify-between gap-3 mb-4">
+                <div className="flex items-center gap-3 min-w-0">
+                  <WalletBrandBadge brand={brand} size="md" />
+                  <div className="min-w-0">
+                    <div className="font-bold text-[#0B0E14] dark:text-white text-sm truncate">
+                      {w.name}
+                    </div>
+                    <div className="text-xs text-slate-600 dark:text-slate-300/80 tabular-nums">
+                      {formatWalletTypeLabel(w.wallet_type)} &bull; {maskRupiah(w.balance)}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  onPointerDown={triggerGlassRipple}
+                  onClick={() => setActiveWalletSheet(null)}
+                  className="glass-press glass-btn p-2 rounded-xl text-slate-600 dark:text-slate-300 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="space-y-2">
+                {isOnline && (
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => {
+                      setActiveWalletSheet(null);
+                      openEditWalletModal(w);
+                    }}
+                    className="glass-press glass-tile w-full px-4 py-3 rounded-2xl text-sm font-semibold flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Pencil className="w-4 h-4 text-blue-500" />
+                      Edit Nama, Icon & Saldo
+                    </span>
+                    <ChevronRight className="w-4 h-4 opacity-50" />
+                  </button>
+                )}
+
+                {isOnline && !isDefault && (
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={async () => {
+                      await handleSetDefaultWallet(w.id);
+                      setActiveWalletSheet(null);
+                      showToast(`"${w.name}" jadi dompet utama WA`);
+                    }}
+                    className="glass-press glass-tile w-full px-4 py-3 rounded-2xl text-sm font-semibold flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Star className="w-4 h-4 text-blue-500" />
+                      Jadikan Dompet Utama WA
+                    </span>
+                    <ChevronRight className="w-4 h-4 opacity-50" />
+                  </button>
+                )}
+
+                <button
+                  onPointerDown={triggerGlassRipple}
+                  onClick={() => {
+                    setFilterWallet(w.id);
+                    setActiveWalletSheet(null);
+                    setActiveTab("transactions");
+                  }}
+                  className="glass-press glass-tile w-full px-4 py-3 rounded-2xl text-sm font-semibold flex items-center justify-between cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <History className="w-4 h-4 text-slate-400" />
+                    Lihat Riwayat Dompet Ini
+                  </span>
+                  <ChevronRight className="w-4 h-4 opacity-50" />
+                </button>
+
+                {isOnline && wallets.length > 1 && (
+                  <button
+                    onPointerDown={triggerGlassRipple}
+                    onClick={async () => {
+                      setActiveWalletSheet(null);
+                      await handleDeleteWallet(w);
+                    }}
+                    className="glass-press glass-tile w-full px-4 py-3 rounded-2xl text-sm font-semibold text-rose-600 dark:text-rose-400 flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Trash2 className="w-4 h-4" />
+                      Hapus Dompet
+                    </span>
+                    <ChevronRight className="w-4 h-4 opacity-50" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ==================== MODAL TAMBAH / EDIT TRANSAKSI MANUAL ==================== */}
+      {txModalOpen && (
+        <div
+          onClick={() => setTxModalOpen(false)}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="modal-enter glass-modal rounded-3xl w-full max-w-md max-h-[90dvh] overflow-y-auto p-6 sm:p-7"
+          >
+            <div className="flex items-center justify-between mb-5">
+              <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] text-base">
+                {editingTx ? "Edit Catatan Transaksi" : "Catat Transaksi Manual"}
+              </h3>
+              <button
+                onClick={() => setTxModalOpen(false)}
+                className="p-2 rounded-xl glass-press glass-btn text-slate-500 hover:text-[#0B0E14] dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveTx} className="space-y-4">
+              <div className="grid grid-cols-3 gap-2 p-1.5 glass-inset rounded-2xl">
+                {(
+                  [
+                    ["EXPENSE", "Pengeluaran"],
+                    ["INCOME", "Pemasukan"],
+                    ["TRANSFER", "Transfer"],
+                  ] as [TxType, string][]
+                ).map(([typeKey, label]) => (
+                  <button
+                    key={typeKey}
+                    type="button"
+                    onClick={() => {
+                      setTxType(typeKey);
+                      if (typeKey !== "TRANSFER") {
+                        const firstCat = categories.find((c) => c.kind === typeKey);
+                        setTxCategoryId(firstCat?.id || "");
+                      }
+                    }}
+                    className={`py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                      txType === typeKey
+                        ? "glass-tile text-[#111318] dark:text-white"
+                        : "text-slate-500 dark:text-slate-400"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                  Nominal (Rp)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  required
+                  placeholder="Contoh: 31000"
+                  value={txAmount}
+                  onChange={(e) => setTxAmount(e.target.value)}
+                  className="w-full px-4 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base font-bold tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                  {txType === "TRANSFER" ? "Dari Dompet Asal" : "Dompet"}
+                </label>
+                <select
+                  value={txWalletId}
+                  onChange={(e) => setTxWalletId(e.target.value)}
+                  className="w-full px-4 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                >
+                  {wallets.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name} ({formatRupiah(w.balance)})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {txType === "TRANSFER" ? (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                    Ke Dompet Tujuan
+                  </label>
+                  <select
+                    value={txTargetWalletId}
+                    onChange={(e) => setTxTargetWalletId(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  >
+                    <option value="">-- Pilih Dompet Tujuan --</option>
+                    {wallets
+                      .filter((w) => w.id !== txWalletId)
+                      .map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name} ({formatRupiah(w.balance)})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                    Kategori
+                  </label>
+                  <select
+                    value={txCategoryId}
+                    onChange={(e) => setTxCategoryId(e.target.value)}
+                    className="w-full px-4 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  >
+                    {categories
+                      .filter((c) => c.kind === txType)
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                    Keterangan
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Tulis keterangan..."
+                    value={txDesc}
+                    onChange={(e) => setTxDesc(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                    Tanggal
+                  </label>
+                  <input
+                    type="date"
+                    value={txDate}
+                    onChange={(e) => setTxDate(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  />
+                </div>
+              </div>
+
+              {formError && (
+                <div className="p-3 rounded-2xl glass-inset text-xs font-medium text-rose-700 dark:text-rose-400">
+                  {formError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full py-3 rounded-2xl text-white font-semibold text-sm glass-press glass-btn-primary cursor-pointer"
+              >
+                {editingTx
+                  ? "Simpan Perubahan"
+                  : isOnline
+                  ? "Simpan Transaksi"
+                  : "Simpan di Perangkat (Offline)"}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL TAMBAH / EDIT DOMPET + PILIH BRAND BANK/E-WALLET ==================== */}
+      {walletModalOpen && (
+        <div
+          onClick={() => setWalletModalOpen(false)}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="modal-enter glass-modal rounded-3xl w-full max-w-lg max-h-[90dvh] flex flex-col overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b glass-divider shrink-0">
+              <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] text-base">
+                {editingWallet ? "Edit Dompet & Koreksi Saldo" : "Tambah Dompet Baru"}
+              </h3>
+              <button
+                onClick={() => setWalletModalOpen(false)}
+                className="p-2 rounded-xl glass-press glass-btn text-slate-500 hover:text-[#0B0E14] dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveWallet} className="overflow-y-auto p-6 space-y-4">
+              {/* Pratinjau Mini Kartu Dompet */}
+              {(() => {
+                const previewBrand = resolveWalletBrand({
+                  name: newWalletName || "BCA",
+                  icon: newWalletIcon,
+                  wallet_type: newWalletType,
+                });
+                const previewNum = Number(newWalletBalance.replace(/[^0-9-]/g, ""));
+                return (
+                  <div className="glass-inset rounded-2xl p-3.5 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <WalletBrandBadge brand={previewBrand} size="md" />
+                      <div className="min-w-0">
+                        <div className="font-bold text-sm text-[#0B0E14] dark:text-[#F4F6FA] truncate">
+                          {newWalletName.trim() || previewBrand.suggestedName}
+                        </div>
+                        <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          {formatWalletTypeLabel(newWalletType)} &bull; {previewBrand.label}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-sm font-extrabold tabular-nums text-[#0B0E14] dark:text-[#F4F6FA] shrink-0">
+                      {formatRupiah(Number.isNaN(previewNum) ? 0 : previewNum)}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Picker Brand Bank / Bank Digital / E-Wallet / Tunai */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    Pilih Icon Bank / E-Wallet
+                  </label>
+                  <div className="relative w-44">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                    <input
+                      type="text"
+                      placeholder="Cari BCA, DANA..."
+                      value={walletBrandSearch}
+                      onChange={(e) => setWalletBrandSearch(e.target.value)}
+                      className="w-full pl-7 pr-2.5 py-1.5 rounded-xl glass-inset text-xs text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="max-h-48 overflow-y-auto pr-1 space-y-3 rounded-2xl glass-inset p-3">
+                  {WALLET_GROUP_ORDER.map((grp) => {
+                    const items = filteredWalletBrands.filter((b) => b.group === grp);
+                    if (items.length === 0) return null;
+                    return (
+                      <div key={grp}>
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                          {WALLET_GROUP_LABELS[grp]}
+                        </div>
+                        <div className="grid grid-cols-4 sm:grid-cols-5 gap-2">
+                          {items.map((brand) => {
+                            const selected = newWalletIcon === brand.id;
+                            return (
+                              <button
+                                key={brand.id}
+                                type="button"
+                                onClick={() => handleSelectWalletBrand(brand)}
+                                className={`p-2 rounded-xl flex flex-col items-center gap-1 transition-all cursor-pointer ${
+                                  selected
+                                    ? "glass-tile ring-2 ring-blue-600 dark:ring-blue-500"
+                                    : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                                }`}
+                              >
+                                <WalletBrandBadge brand={brand} size="sm" />
+                                <span className="text-[10px] font-semibold text-slate-700 dark:text-slate-200 truncate w-full text-center">
+                                  {brand.label}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                  {filteredWalletBrands.length === 0 && (
+                    <div className="text-center text-xs text-slate-500 py-4">
+                      Brand tidak ditemukan. Kamu tetap bisa ketik nama dompet bebas di bawah!
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                    Nama Dompet
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Contoh: BCA Utama"
+                    value={newWalletName}
+                    onChange={(e) => setNewWalletName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                    Jenis Dompet
+                  </label>
+                  <select
+                    value={newWalletType}
+                    onChange={(e) => setNewWalletType(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                  >
+                    <option value="CASH">Tunai (CASH)</option>
+                    <option value="BANK">Rekening Bank (BANK)</option>
+                    <option value="EWALLET">E-Wallet (EWALLET)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                  {editingWallet ? "Sesuaikan Saldo Saat Ini (Rp)" : "Saldo Awal (Rp)"}
+                </label>
+                <input
+                  type="number"
+                  value={newWalletBalance}
+                  onChange={(e) => setNewWalletBalance(e.target.value)}
+                  className="w-full px-4 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm font-bold tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={newWalletDefault}
+                  onChange={(e) => setNewWalletDefault(e.target.checked)}
+                />
+                Jadikan dompet default otomatis saat chat di WA
+              </label>
+
+              {walletError && (
+                <div className="p-3 rounded-2xl glass-inset text-xs font-medium text-rose-700 dark:text-rose-400">
+                  {walletError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="w-full py-3 rounded-2xl text-white font-semibold text-sm glass-press glass-btn-primary cursor-pointer"
+              >
+                {editingWallet ? "Simpan Perubahan Dompet" : "Buat Dompet"}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL KELOLA KATEGORI CUSTOM ==================== */}
+      {categoryModalOpen && (
+        <div
+          onClick={() => setCategoryModalOpen(false)}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="modal-enter glass-modal rounded-3xl w-full max-w-md max-h-[85vh] flex flex-col overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b glass-divider">
+              <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] text-base">
+                Kelola Kategori Custom
+              </h3>
+              <button
+                onClick={() => setCategoryModalOpen(false)}
+                className="p-2 rounded-xl glass-press glass-btn text-slate-500 hover:text-[#0B0E14] dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={handleCreateCategory}
+              className="p-5 border-b glass-divider space-y-3"
+            >
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  type="text"
+                  required
+                  placeholder="Nama kategori baru..."
+                  value={newCatName}
+                  onChange={(e) => setNewCatName(e.target.value)}
+                  className="sm:col-span-2 px-3.5 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                />
+                <select
+                  value={newCatKind}
+                  onChange={(e) =>
+                    setNewCatKind(e.target.value as "EXPENSE" | "INCOME")
+                  }
+                  className="px-3 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                >
+                  <option value="EXPENSE">Pengeluaran</option>
+                  <option value="INCOME">Pemasukan</option>
+                </select>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  {COLOR_SWATCHES.map((swatch) => (
+                    <button
+                      key={swatch}
+                      type="button"
+                      onClick={() => setNewCatColor(swatch)}
+                      className={`w-6 h-6 rounded-full cursor-pointer transition-transform ${
+                        newCatColor === swatch
+                          ? "ring-2 ring-offset-1 ring-zinc-800 dark:ring-white dark:ring-offset-[#141720] scale-110"
+                          : "opacity-80 hover:opacity-100"
+                      }`}
+                      style={{ backgroundColor: swatch }}
+                      aria-label={`Pilih warna kategori ${swatch}`}
+                    />
+                  ))}
+                </div>
+
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl text-white text-xs font-semibold glass-press glass-btn-primary cursor-pointer"
+                >
+                  + Tambah
+                </button>
+              </div>
+
+              {categoryError && (
+                <div className="p-2.5 rounded-2xl glass-inset text-xs font-medium text-rose-700 dark:text-rose-400">
+                  {categoryError}
+                </div>
+              )}
+            </form>
+
+            <div className="p-5 overflow-y-auto space-y-5">
+              <div>
+                <div className="text-xs font-bold uppercase tracking-wider text-rose-700 dark:text-rose-400 mb-2.5">
+                  Pengeluaran ({expenseCategories.length})
+                </div>
+                <div className="space-y-2.5">
+                  {expenseCategories.map((cat) => (
+                    <div
+                      key={cat.id}
+                      className="flex items-center justify-between px-4 py-2.5 rounded-2xl glass-inset"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0"
+                          style={{ backgroundColor: cat.color || "#dc2626" }}
+                        />
+                        <span className="text-sm font-medium text-slate-800 dark:text-slate-200 truncate">
+                          {cat.name}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCategory(cat)}
+                        title="Hapus kategori"
+                        className="p-1.5 rounded-lg glass-press glass-btn text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="text-xs font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400 mb-2.5">
+                  Pemasukan ({incomeCategories.length})
+                </div>
+                <div className="space-y-2.5">
+                  {incomeCategories.map((cat) => (
+                    <div
+                      key={cat.id}
+                      className="flex items-center justify-between px-4 py-2.5 rounded-2xl glass-inset"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="w-3 h-3 rounded-full shrink-0"
+                          style={{ backgroundColor: cat.color || "#059669" }}
+                        />
+                        <span className="text-sm font-medium text-slate-800 dark:text-slate-200 truncate">
+                          {cat.name}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCategory(cat)}
+                        title="Hapus kategori"
+                        className="p-1.5 rounded-lg glass-press glass-btn text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL PROFIL SAYA & EDIT FOTO AVATAR ==================== */}
+      {profileModalOpen && (
+        <div
+          onClick={() => setProfileModalOpen(false)}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="modal-enter glass-modal rounded-3xl w-full max-w-md max-h-[90dvh] flex flex-col overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b glass-divider shrink-0">
+              <h3 className="font-bold text-[#0B0E14] dark:text-[#F4F6FA] text-base">
+                Profil Saya
+              </h3>
+              <button
+                onClick={() => setProfileModalOpen(false)}
+                className="p-2 rounded-xl glass-press glass-btn text-slate-500 hover:text-[#0B0E14] dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveProfile} className="overflow-y-auto p-6 space-y-5">
+              {/* Pratinjau Foto Profil Bulat */}
+              <div className="flex flex-col items-center gap-3">
+                <div className="relative">
+                  {profileAvatarDraft ? (
+                    <img
+                      src={profileAvatarDraft}
+                      alt={profileName || user.name}
+                      className="w-24 h-24 rounded-full object-cover glass-inset ring-2 ring-slate-200/80 dark:ring-white/15"
+                    />
+                  ) : (
+                    <div className="w-24 h-24 rounded-full glass-inset ring-2 ring-slate-200/80 dark:ring-white/15 flex items-center justify-center text-3xl font-extrabold text-blue-600 dark:text-blue-400">
+                      {(profileName || user.name || "W").slice(0, 1).toUpperCase()}
+                    </div>
+                  )}
+
+                  <input
+                    ref={avatarInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleAvatarFileSelected}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => avatarInputRef.current?.click()}
+                    title="Ganti foto profil"
+                    className="absolute bottom-0 right-0 p-2 rounded-full text-white glass-press glass-btn-primary cursor-pointer"
+                  >
+                    <Camera className="w-4 h-4" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => avatarInputRef.current?.click()}
+                    className="px-3 py-1.5 rounded-xl glass-press glass-btn text-xs font-semibold text-blue-600 dark:text-blue-400 cursor-pointer"
+                  >
+                    Ganti Foto
+                  </button>
+                  {profileAvatarDraft && (
+                    <button
+                      type="button"
+                      onClick={() => setProfileAvatarDraft(null)}
+                      className="px-3 py-1.5 rounded-xl glass-press glass-btn text-xs font-semibold text-rose-600 dark:text-rose-400 cursor-pointer"
+                    >
+                      Hapus Foto
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                  Nama Panggilan
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={profileName}
+                  onChange={(e) => setProfileName(e.target.value)}
+                  className="w-full px-4 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                  Nomor WhatsApp Terhubung
+                </label>
+                <div className="w-full px-4 py-2.5 rounded-2xl glass-inset text-sm text-slate-500 dark:text-slate-400 tabular-nums">
+                  +{user.phone_number}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                  Dompet Utama (Default WA)
+                </label>
+                <select
+                  value={profileDefaultWallet}
+                  onChange={(e) => setProfileDefaultWallet(e.target.value)}
+                  className="w-full px-4 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                >
+                  {wallets.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Pemilih 3 Tema Tampilan (Langsung aktif & jalan offline) */}
+              <div className="pt-3 border-t glass-divider space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
+                      Tema Tampilan
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Langsung aktif, tersimpan di perangkat
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => setDarkMode((d) => !d)}
+                    className="glass-press glass-btn px-2.5 py-1.5 rounded-xl text-[11px] font-semibold flex items-center gap-1.5 text-slate-700 dark:text-slate-200 cursor-pointer"
+                  >
+                    {darkMode ? (
+                      <>
+                        <Sun className="w-3.5 h-3.5" />
+                        Terang
+                      </>
+                    ) : (
+                      <>
+                        <Moon className="w-3.5 h-3.5" />
+                        Gelap
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2">
+                  {THEME_OPTIONS.map((t) => {
+                    const selected = uiStyle === t.id;
+                    const bg = darkMode ? t.darkBg : t.lightBg;
+                    const cardBg = darkMode ? t.darkCard : t.lightCard;
+                    const accent = darkMode ? t.darkAccent : t.lightAccent;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onPointerDown={triggerGlassRipple}
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setUiStyle(t.id);
+                          showToast(`Tema ${t.name} aktif`);
+                        }}
+                        className={`glass-press rounded-2xl p-2 text-left transition-all cursor-pointer border ${
+                          selected
+                            ? "border-blue-500 ring-2 ring-blue-500/35 bg-slate-100/80 dark:bg-white/[0.09]"
+                            : "border-slate-200/80 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/25 bg-slate-50/60 dark:bg-white/[0.03]"
+                        }`}
+                      >
+                        <div
+                          className="h-12 w-full rounded-xl p-1.5 relative overflow-hidden border border-black/5 dark:border-white/15 flex flex-col justify-between"
+                          style={{ background: bg }}
+                        >
+                          <div
+                            className="w-full h-5 rounded-md border border-white/60 dark:border-white/20"
+                            style={{ background: cardBg }}
+                          />
+                          <div className="flex items-center justify-between">
+                            <span
+                              className="h-1.5 w-6 rounded-full"
+                              style={{ background: accent }}
+                            />
+                            {selected && (
+                              <CheckCircle2
+                                className="w-3.5 h-3.5 shrink-0 drop-shadow-sm"
+                                style={{ color: accent }}
+                              />
+                            )}
+                          </div>
+                        </div>
+                        <div className="mt-1.5 text-[11px] font-bold text-[#0B0E14] dark:text-[#F4F6FA] leading-tight truncate">
+                          {t.name}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                          {t.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {!isOnline && (
+                <div className="p-3 rounded-2xl glass-inset text-xs text-amber-700 dark:text-amber-400">
+                  Sambungkan internet dulu untuk menyimpan perubahan profil ke server.
+                </div>
+              )}
+
+              {profileError && (
+                <div className="p-3 rounded-2xl glass-inset text-xs font-medium text-rose-700 dark:text-rose-400">
+                  {profileError}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={profileSaving || !isOnline}
+                onPointerDown={triggerGlassRipple}
+                className="glass-press glass-btn-primary w-full py-3 rounded-2xl font-semibold text-sm cursor-pointer disabled:opacity-50"
+              >
+                {profileSaving ? "Menyimpan..." : "Simpan Profil"}
+              </button>
+
+              <div className="pt-3 border-t glass-divider space-y-2">
+                {isOnline && (
+                  <button
+                    type="button"
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => {
+                      setProfileModalOpen(false);
+                      setCategoryError(null);
+                      setCategoryModalOpen(true);
+                    }}
+                    className="glass-press glass-tile w-full py-2.5 px-3.5 rounded-2xl text-xs font-semibold flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Tag className="w-3.5 h-3.5 text-blue-500" />
+                      Kelola Kategori Custom
+                    </span>
+                    <ChevronRight className="w-4 h-4 opacity-50" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onPointerDown={triggerGlassRipple}
+                  onClick={handleLogout}
+                  className="glass-press glass-tile w-full py-2.5 px-3.5 rounded-2xl text-xs font-semibold text-rose-600 dark:text-rose-400 flex items-center justify-between cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <LogOut className="w-3.5 h-3.5" />
+                    Keluar Akun
+                  </span>
+                  <ChevronRight className="w-4 h-4 opacity-50" />
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Notifikasi Toast Ringan */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="modal-enter fixed bottom-24 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl glass-modal text-sm font-semibold text-[#111318] dark:text-blue-300 flex items-center gap-2 whitespace-nowrap"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span>{toast}</span>
+        </div>
+      )}
+    </div>
+  );
+}

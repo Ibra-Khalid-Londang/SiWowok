@@ -1,0 +1,8 @@
+{
+  "name": "Wowok — Asisten Keuangan Pintar",
+  "short_name": "Wowok",
+  "description": "Aplikasi pencatat dompet & asisten keuangan pintar Wowok (Online & Offline)",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#06070B"
+}

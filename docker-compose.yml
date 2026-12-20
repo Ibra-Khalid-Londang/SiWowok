@@ -1,0 +1,28 @@
+services:
+  wowok:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: wowok-app
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      DATABASE_URL: "sqlite:///data/wowok.db?mode=rwc"
+      WA_BRIDGE_HOST: "0.0.0.0"
+      WA_BRIDGE_PORT: "3001"
+      WA_BRIDGE_URL: "http://127.0.0.1:3001"
+      WA_AUTH_DIR: "/data/auth_session"
+    ports:
+      # Aplikasi Web & API publik
+      - "8080:8080"
+      # Panel Scan QR WhatsApp — terikat ke localhost VPS agar AMAN dari publik!
+      # Akses dari laptop lewat SSH tunnel: ssh -L 3001:127.0.0.1:3001 ubuntu@IP_VPS
+      - "127.0.0.1:3001:3001"
+    volumes:
+      - wowok_data:/data
+
+volumes:
+  wowok_data:

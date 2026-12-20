@@ -1,0 +1,28 @@
+# Build artifacts
+/target/
+**/node_modules/
+**/dist/
+*.tsbuildinfo
+
+# Environment, Secrets & Local Database
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.pem
+*.key
+
+# WhatsApp Bridge Runtime Session
+wa-bridge/auth_session/
+wa-bridge/jid_map.json
+
+# Local Design Scratch
+wowok-ui-showcase.html
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

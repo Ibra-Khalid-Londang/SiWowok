@@ -1,0 +1,479 @@
+import { applyLocalBalanceDelta, generateId, localDb } from "./offlineDb";
+import type {
+  Category,
+  ChatMessage,
+  PendingDraft,
+  QuickAction,
+  Transaction,
+  TxType,
+  UserProfile,
+  Wallet,
+} from "./types";
+
+const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+
+export function getSavedToken(): string | null {
+  return localStorage.getItem("wowok_token");
+}
+
+export function getSavedUser(): UserProfile | null {
+  const raw = localStorage.getItem("wowok_user");
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as UserProfile;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSession(token: string, user: UserProfile) {
+  localStorage.setItem("wowok_token", token);
+  localStorage.setItem("wowok_user", JSON.stringify(user));
+}
+
+export async function clearSession() {
+  localStorage.removeItem("wowok_token");
+  localStorage.removeItem("wowok_user");
+  localStorage.removeItem("wowok_last_synced_at");
+  await localDb.wallets.clear();
+  await localDb.categories.clear();
+  await localDb.transactions.clear();
+  await localDb.outbox.clear();
+}
+
+async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getSavedToken();
+  const headers = new Headers(init.headers || {});
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  if (!(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const resp = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    headers,
+  });
+
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || data.ok === false) {
+    throw new Error(data.error || `Gagal menghubungi server (${resp.status})`);
+  }
+  return data as T;
+}
+
+export async function requestOtp(phoneNumber: string) {
+  return apiFetch<{
+    ok: boolean;
+    phone_number: string;
+    message: string;
+    wa_delivered?: boolean;
+    dev_otp_code?: string;
+  }>("/api/auth/request-otp", {
+    method: "POST",
+    body: JSON.stringify({ phone_number: phoneNumber }),
+  });
+}
+
+export async function verifyOtp(phoneNumber: string, otpCode: string, name?: string) {
+  return apiFetch<{
+    ok: boolean;
+    token: string;
+    user: UserProfile;
+  }>("/api/auth/verify-otp", {
+    method: "POST",
+    body: JSON.stringify({ phone_number: phoneNumber, otp_code: otpCode, name }),
+  });
+}
+
+/**
+ * Mesin Sinkronisasi Offline-First <-> Server Rust
+ * Mengirim semua antrean Outbox yang dicatat saat Offline,
+ * lalu menarik data terbaru (termasuk yang dicatat via WhatsApp!) ke IndexedDB lokal.
+ */
+export async function syncWithServer(): Promise<{
+  online: boolean;
+  pendingCount: number;
+  user?: UserProfile;
+}> {
+  const token = getSavedToken();
+  if (!token || !navigator.onLine) {
+    const count = await localDb.outbox.count();
+    return { online: false, pendingCount: count };
+  }
+
+  try {
+    const outboxItems = await localDb.outbox.orderBy("created_at").toArray();
+    const lastSyncedAt = localStorage.getItem("wowok_last_synced_at");
+
+    const resp = await apiFetch<{
+      ok: boolean;
+      synced_at: string;
+      applied_ops: string[];
+      user: UserProfile;
+      wallets: Wallet[];
+      categories: Category[];
+      transactions: Transaction[];
+    }>("/api/sync", {
+      method: "POST",
+      body: JSON.stringify({
+        last_synced_at: lastSyncedAt,
+        mutations: outboxItems,
+      }),
+    });
+
+    if (resp.applied_ops.length > 0) {
+      await localDb.outbox.bulkDelete(resp.applied_ops);
+    }
+
+    localStorage.setItem("wowok_user", JSON.stringify(resp.user));
+    localStorage.setItem("wowok_last_synced_at", resp.synced_at);
+
+    await localDb.transaction("rw", localDb.wallets, localDb.categories, localDb.transactions, async () => {
+      await localDb.wallets.clear();
+      await localDb.wallets.bulkPut(resp.wallets);
+
+      await localDb.categories.clear();
+      await localDb.categories.bulkPut(resp.categories);
+
+      if (!lastSyncedAt) {
+        await localDb.transactions.clear();
+        await localDb.transactions.bulkPut(resp.transactions.filter((t) => !t.deleted_at));
+      } else {
+        for (const tx of resp.transactions) {
+          if (tx.deleted_at) {
+            await localDb.transactions.delete(tx.id);
+          } else {
+            await localDb.transactions.put(tx);
+          }
+        }
+      }
+    });
+
+    const remaining = await localDb.outbox.count();
+    return { online: true, pendingCount: remaining, user: resp.user };
+  } catch {
+    const count = await localDb.outbox.count();
+    return { online: false, pendingCount: count };
+  }
+}
+
+/**
+ * Tambah Transaksi Offline-First:
+ * Langsung tersimpan ke IndexedDB & mengupdate saldo dompet di layar seketika (0ms),
+ * lalu disinkronkan ke server Rust jika online (atau masuk antrean jika offline!).
+ */
+export async function createTransactionOfflineFirst(input: {
+  user_id: string;
+  wallet_id: string;
+  target_wallet_id?: string | null;
+  category_id?: string | null;
+  tx_type: TxType;
+  amount: number;
+  description: string;
+  tx_date: string;
+}) {
+  const now = new Date().toISOString();
+  const txId = generateId();
+  const tx: Transaction = {
+    id: txId,
+    user_id: input.user_id,
+    wallet_id: input.wallet_id,
+    target_wallet_id: input.tx_type === "TRANSFER" ? input.target_wallet_id || null : null,
+    category_id: input.tx_type === "TRANSFER" ? null : input.category_id || null,
+    tx_type: input.tx_type,
+    amount: input.amount,
+    description: input.description,
+    source: navigator.onLine ? "APP" : "OFFLINE_SYNC",
+    tx_date: input.tx_date || now,
+    created_at: now,
+    updated_at: now,
+    deleted_at: null,
+  };
+
+  await localDb.transactions.put(tx);
+  await applyLocalBalanceDelta(
+    tx.tx_type,
+    tx.wallet_id,
+    tx.target_wallet_id,
+    tx.amount,
+    1
+  );
+
+  await localDb.outbox.put({
+    op_id: generateId(),
+    action: "CREATE",
+    data: {
+      id: tx.id,
+      wallet_id: tx.wallet_id,
+      target_wallet_id: tx.target_wallet_id,
+      category_id: tx.category_id,
+      tx_type: tx.tx_type,
+      amount: tx.amount,
+      description: tx.description,
+      source: tx.source,
+      tx_date: tx.tx_date,
+    },
+    created_at: now,
+  });
+
+  if (navigator.onLine) {
+    await syncWithServer();
+  }
+}
+
+export async function updateTransactionOfflineFirst(
+  txId: string,
+  updates: {
+    wallet_id: string;
+    target_wallet_id?: string | null;
+    category_id?: string | null;
+    tx_type: TxType;
+    amount: number;
+    description: string;
+    tx_date: string;
+  }
+) {
+  const existing = await localDb.transactions.get(txId);
+  if (!existing) return;
+
+  const now = new Date().toISOString();
+  // Batalkan efek lama di lokal
+  await applyLocalBalanceDelta(
+    existing.tx_type,
+    existing.wallet_id,
+    existing.target_wallet_id,
+    existing.amount,
+    -1
+  );
+
+  const updatedTx: Transaction = {
+    ...existing,
+    wallet_id: updates.wallet_id,
+    target_wallet_id: updates.tx_type === "TRANSFER" ? updates.target_wallet_id || null : null,
+    category_id: updates.tx_type === "TRANSFER" ? null : updates.category_id || null,
+    tx_type: updates.tx_type,
+    amount: updates.amount,
+    description: updates.description,
+    tx_date: updates.tx_date,
+    updated_at: now,
+  };
+
+  await localDb.transactions.put(updatedTx);
+  await applyLocalBalanceDelta(
+    updatedTx.tx_type,
+    updatedTx.wallet_id,
+    updatedTx.target_wallet_id,
+    updatedTx.amount,
+    1
+  );
+
+  await localDb.outbox.put({
+    op_id: generateId(),
+    action: "UPDATE",
+    tx_id: txId,
+    data: {
+      wallet_id: updatedTx.wallet_id,
+      target_wallet_id: updatedTx.target_wallet_id,
+      category_id: updatedTx.category_id,
+      tx_type: updatedTx.tx_type,
+      amount: updatedTx.amount,
+      description: updatedTx.description,
+      tx_date: updatedTx.tx_date,
+    },
+    created_at: now,
+  });
+
+  if (navigator.onLine) {
+    await syncWithServer();
+  }
+}
+
+export async function deleteTransactionOfflineFirst(txId: string) {
+  const existing = await localDb.transactions.get(txId);
+  if (!existing) return;
+
+  await applyLocalBalanceDelta(
+    existing.tx_type,
+    existing.wallet_id,
+    existing.target_wallet_id,
+    existing.amount,
+    -1
+  );
+  await localDb.transactions.delete(txId);
+
+  await localDb.outbox.put({
+    op_id: generateId(),
+    action: "DELETE",
+    tx_id: txId,
+    created_at: new Date().toISOString(),
+  });
+
+  if (navigator.onLine) {
+    await syncWithServer();
+  }
+}
+
+export async function createNewWallet(input: {
+  name: string;
+  wallet_type: string;
+  initial_balance: number;
+  icon?: string;
+  color?: string;
+  set_as_default: boolean;
+}) {
+  const res = await apiFetch<{ ok: boolean; wallet: Wallet }>("/api/wallets", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+  await syncWithServer();
+  return res.wallet;
+}
+
+export async function updateWallet(
+  walletId: string,
+  input: {
+    name?: string;
+    wallet_type?: string;
+    balance?: number;
+    icon?: string;
+    color?: string;
+    set_as_default?: boolean;
+  }
+) {
+  const res = await apiFetch<{ ok: boolean; wallet: Wallet }>(
+    `/api/wallets/${walletId}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(input),
+    }
+  );
+  await syncWithServer();
+  return res.wallet;
+}
+
+export async function deleteWallet(walletId: string) {
+  const res = await apiFetch<{ ok: boolean; deleted_id: string }>(
+    `/api/wallets/${walletId}`,
+    {
+      method: "DELETE",
+    }
+  );
+  await syncWithServer();
+  return res;
+}
+
+export async function createCategory(input: {
+  name: string;
+  kind: "EXPENSE" | "INCOME";
+  color?: string;
+}) {
+  const res = await apiFetch<{ ok: boolean; category: Category }>(
+    "/api/categories",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    }
+  );
+  await syncWithServer();
+  return res.category;
+}
+
+export async function deleteCategory(catId: string) {
+  const res = await apiFetch<{ ok: boolean; deleted_id: string }>(
+    `/api/categories/${catId}`,
+    {
+      method: "DELETE",
+    }
+  );
+  await syncWithServer();
+  return res;
+}
+
+export async function fetchSyncVersion(): Promise<string | null> {
+  const token = getSavedToken();
+  if (!token || !navigator.onLine) return null;
+  try {
+    const res = await apiFetch<{ ok: boolean; version: string }>("/api/sync/version");
+    return res.version || "";
+  } catch {
+    return null;
+  }
+}
+
+export async function setDefaultWallet(walletId: string) {
+  return updateUserProfile({ default_wallet_id: walletId });
+}
+
+export async function updateUserProfile(input: {
+  name?: string;
+  default_wallet_id?: string;
+  avatar_url?: string;
+}) {
+  const res = await apiFetch<{ ok: boolean; user: UserProfile }>("/api/auth/profile", {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+  localStorage.setItem("wowok_user", JSON.stringify(res.user));
+  return res.user;
+}
+
+export interface ChatTurnResponse {
+  reply: string;
+  pending_drafts: PendingDraft[];
+  quick_actions: QuickAction[];
+  saved_transactions: Transaction[];
+}
+
+export async function fetchChatHistory(before?: string, limit = 40) {
+  const params = new URLSearchParams();
+  params.set("limit", String(limit));
+  if (before) params.set("before", before);
+  return apiFetch<{
+    ok: boolean;
+    messages: ChatMessage[];
+    has_more: boolean;
+    pending_drafts: PendingDraft[];
+    quick_actions: QuickAction[];
+    gemini_configured: boolean;
+  }>(`/api/chat/history?${params.toString()}`);
+}
+
+export async function sendWowokChat(message: string) {
+  const res = await apiFetch<{ ok: boolean; result: ChatTurnResponse }>("/api/chat/message", {
+    method: "POST",
+    body: JSON.stringify({ message }),
+  });
+  if (res.result.saved_transactions.length > 0) {
+    await syncWithServer();
+  }
+  return res.result;
+}
+
+export async function sendWowokConfirm(action: string) {
+  const res = await apiFetch<{ ok: boolean; result: ChatTurnResponse }>("/api/chat/confirm", {
+    method: "POST",
+    body: JSON.stringify({ action }),
+  });
+  if (res.result.saved_transactions.length > 0) {
+    await syncWithServer();
+  }
+  return res.result;
+}
+
+export async function uploadReceiptToWowok(file: File, caption: string) {
+  const form = new FormData();
+  form.append("image", file);
+  if (caption.trim()) {
+    form.append("caption", caption.trim());
+  }
+  return apiFetch<{
+    ok: boolean;
+    image_deleted: boolean;
+    result: ChatTurnResponse;
+  }>("/api/chat/receipt", {
+    method: "POST",
+    body: form,
+  });
+}

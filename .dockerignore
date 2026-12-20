@@ -1,0 +1,12 @@
+target/
+**/node_modules/
+frontend/dist/
+frontend/src-tauri/target/
+wa-bridge/auth_session/
+.env
+*.db
+*.db-shm
+*.db-wal
+.git/
+.gitignore
+*.log
