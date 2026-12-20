@@ -477,3 +477,49 @@ export async function uploadReceiptToWowok(file: File, caption: string) {
     body: form,
   });
 }
+
+export const APP_VERSION = "1.0.3";
+
+export interface AppVersionInfo {
+  ok: boolean;
+  current_server_version: string;
+  latest_version: string;
+  release_url: string;
+  apk_url: string | null;
+  apk_name: string | null;
+  published_at: string | null;
+  cached: boolean;
+}
+
+export function isNewerSemver(current: string, latest: string): boolean {
+  const parse = (v: string): [number, number, number] | null => {
+    const clean = v.trim().replace(/^[vV]/, "").split(/[-+]/)[0];
+    const parts = clean.split(".");
+    const a = Number(parts[0]);
+    const b = Number(parts[1] ?? "0");
+    const c = Number(parts[2] ?? "0");
+    if ([a, b, c].some((n) => Number.isNaN(n) || n < 0)) return null;
+    return [a, b, c];
+  };
+  const ca = parse(current);
+  const cb = parse(latest);
+  if (!ca || !cb) return false;
+  for (let i = 0; i < 3; i++) {
+    if (cb[i] > ca[i]) return true;
+    if (cb[i] < ca[i]) return false;
+  }
+  return false;
+}
+
+export async function fetchLatestAppVersion(): Promise<AppVersionInfo | null> {
+  try {
+    const resp = await fetch(`${API_BASE}/api/app/version`, {
+      cache: "no-store",
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as AppVersionInfo;
+    return data && data.ok ? data : null;
+  } catch {
+    return null;
+  }
+}

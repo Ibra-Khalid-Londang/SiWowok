@@ -33,10 +33,12 @@ Catat pemasukan, pengeluaran, dan transfer cukup dari **WhatsApp**, **Web/PWA**,
   Saat tanpa koneksi internet, saldo, riwayat, pencarian, serta tambah/edit/hapus transaksi tetap berjalan penuh melalui **IndexedDB (Dexie.js)**. Begitu online, antrean otomatis tersinkron ke server Rust (`/api/sync`).
 - **UI Adaptif Multi-Perangkat + 3 Pilihan Tema**  
   Mendukung Desktop (Bento Grid 12 kolom), Tablet, HP *full-screen* dengan Curved-Notch Floating Dock, serta mode ringkas **Smartwatch (`<= 280px`)**. Tersedia 3 tema (*Crystal Glass*, *Clean Minimal*, dan *Velvet Violet*) masing-masing dalam mode Terang & Gelap, lengkap dengan 22+ ikon bank dan e-wallet Indonesia.
-- **Profil Multi-Pengguna & Ekspor Laporan**  
-  Login berbasis OTP WhatsApp, foto profil pengguna, kategori *custom*, dompet utama default, filter & paginasi riwayat, serta ekspor laporan **CSV/Excel (UTF-8 BOM)** dan **PDF siap cetak**.
-- **Keamanan Berlapis**  
-  Autentikasi JWT, *prepared statements* SQLite mode WAL, *rate limiting*, header keamanan HTTP, validasi ukuran upload, serta isolasi kredensial melalui file `.env`.
+- **Profil Multi-Pengguna, Analitik & Ekspor Laporan**  
+  Login berbasis OTP WhatsApp, foto profil pengguna, kategori *custom*, dompet utama default, filter & paginasi riwayat, analitik keuangan server-side (`/api/reports/analytics`), ekspor laporan **CSV/Excel (UTF-8 BOM)** anti *formula injection* (`/api/reports/export.csv`), serta **PDF siap cetak**.
+- **Notifikasi Pembaruan APK Otomatis**  
+  Aplikasi mengecek rilis terbaru melalui endpoint Rust `/api/app/version` (cache 15 menit) dan menampilkan tombol unduh langsung dari GitHub Releases, plus pengecekan manual di menu **Profil Saya**.
+- **Keamanan & Pengujian Terotomatisasi**  
+  Autentikasi JWT, *prepared statements* SQLite mode WAL, *rate limiting*, header keamanan HTTP, validasi ukuran upload, isolasi kredensial `.env`, serta **22+ unit & integration test Rust** yang dijalankan otomatis di CI.
 
 ---
 
@@ -142,7 +144,7 @@ Panduan langkah demi langkah (swap, volume `/data`, pairing WA melalui SSH tunne
 
 ### Unduh APK Siap Pasang (GitHub Releases)
 Setiap tag rilis (`v*`) otomatis memicu GitHub Actions ([`build-android-apk.yml`](.github/workflows/build-android-apk.yml)) untuk mem-build dan menandatangani APK ARM64 secara gratis di cloud:
-- Unduh **`SiWowok-v1.0.2-arm64.apk`** dari halaman [**GitHub Releases**](https://github.com/Ibra-Khalid-Londang/SiWowok/releases).
+- Unduh **`SiWowok-v1.0.3-arm64.apk`** dari halaman [**GitHub Releases**](https://github.com/Ibra-Khalid-Londang/SiWowok/releases).
 
 ### Build Manual di Lokal
 Pastikan Android Studio SDK & NDK sudah terpasang, lalu jalankan dari folder `frontend/`:

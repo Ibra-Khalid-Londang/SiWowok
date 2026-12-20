@@ -5,12 +5,16 @@ mod config;
 mod db;
 mod error;
 mod models;
+mod reports;
 mod security;
 mod sync;
 mod transactions;
 mod wallets;
 mod whatsapp;
 mod wowok_ai;
+
+#[cfg(test)]
+mod tests;
 
 use axum::{
     middleware,
@@ -44,41 +48,15 @@ async fn health_check() -> Json<Value> {
     }))
 }
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "wowok_backend=info,tower_http=info".into()),
-        )
-        .with(tracing_subscriber::fmt::layer())
-        .init();
-
-    let config = AppConfig::from_env();
-    if config.jwt_secret.to_lowercase().contains("dev") || config.jwt_secret.len() < 24 {
-        tracing::warn!(
-            "⚠️ [KEAMANAN] JWT_SECRET masih memakai nilai dev/pendek. Wajib diganti dengan string acak kuat sebelum deploy ke publik!"
-        );
-    }
-    let db = db::init_db(&config.database_url)
-        .await
-        .expect("Gagal menginisialisasi database SQLite Wowok");
-
-    tracing::info!("✅ Database SQLite (WAL Mode) siap digunakan!");
-
-    let rate_limiter = security::RateLimiter::new();
-    let state = AppState {
-        db,
-        config: config.clone(),
-    };
-
+pub fn build_router(state: AppState, rate_limiter: security::RateLimiter) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
 
-    let app = Router::new()
+    Router::new()
         .route("/api/health", get(health_check))
+        .route("/api/app/version", get(reports::get_app_version))
         // Autentikasi Nomor WA + OTP
         .route("/api/auth/request-otp", post(auth::request_otp))
         .route("/api/auth/verify-otp", post(auth::verify_otp))
@@ -111,8 +89,10 @@ async fn main() {
             "/api/transactions/:id",
             patch(transactions::update_transaction).delete(transactions::delete_transaction),
         )
-        // Dashboard & Sinkronisasi Offline-First
+        // Dashboard, Analitik, Ekspor CSV & Sinkronisasi Offline-First
         .route("/api/dashboard/summary", get(transactions::dashboard_summary))
+        .route("/api/reports/analytics", get(reports::get_analytics))
+        .route("/api/reports/export.csv", get(reports::export_csv))
         .route("/api/sync", post(sync::sync_offline_data))
         .route("/api/sync/version", get(sync::sync_version))
         // Otak AI Chatbot Wowok (Teks Multi-Item, Konfirmasi Draft Bertumpuk, Audit, & Foto Struk Zero-Retention)
@@ -144,7 +124,38 @@ async fn main() {
         .layer(middleware::from_fn(security::security_headers_middleware))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state)
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "wowok_backend=info,tower_http=info".into()),
+        )
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
+    let config = AppConfig::from_env();
+    if config.jwt_secret.to_lowercase().contains("dev") || config.jwt_secret.len() < 24 {
+        tracing::warn!(
+            "⚠️ [KEAMANAN] JWT_SECRET masih memakai nilai dev/pendek. Wajib diganti dengan string acak kuat sebelum deploy ke publik!"
+        );
+    }
+    let db = db::init_db(&config.database_url)
+        .await
+        .expect("Gagal menginisialisasi database SQLite Wowok");
+
+    tracing::info!("✅ Database SQLite (WAL Mode) siap digunakan!");
+
+    let rate_limiter = security::RateLimiter::new();
+    let state = AppState {
+        db,
+        config: config.clone(),
+    };
+
+    let app = build_router(state, rate_limiter);
 
     let addr: SocketAddr = format!("{}:{}", config.host, config.port)
         .parse()
