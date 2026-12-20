@@ -792,3 +792,43 @@ async fn sql_injection_payloads_remain_harmless() {
     assert_eq!(w_check, StatusCode::OK);
     assert_eq!(w_body["total_balance"], 50000);
 }
+
+#[tokio::test]
+async fn cors_preflight_allows_tauri_origin_and_authorization_header() {
+    let app = setup_test_app().await;
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/api/sync")
+        .header("Origin", "http://tauri.localhost")
+        .header("Access-Control-Request-Method", "POST")
+        .header("Access-Control-Request-Headers", "authorization, content-type")
+        .body(Body::empty())
+        .expect("build cors preflight request");
+
+    let resp = app.clone().oneshot(req).await.expect("dispatch preflight");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let acao = resp
+        .headers()
+        .get("access-control-allow-origin")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(acao, "*");
+
+    let acah = resp
+        .headers()
+        .get("access-control-allow-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    assert!(
+        acah.contains("authorization"),
+        "expected authorization in access-control-allow-headers, got: {}",
+        acah
+    );
+    assert!(
+        acah.contains("content-type"),
+        "expected content-type in access-control-allow-headers, got: {}",
+        acah
+    );
+}

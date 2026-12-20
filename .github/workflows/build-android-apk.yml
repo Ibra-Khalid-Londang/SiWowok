@@ -100,24 +100,91 @@ jobs:
           PY
           ls -lh frontend/src-tauri/gen/android/app/src/main/res/mipmap-xxxhdpi/
 
-      - name: Enable cleartext HTTP traffic in AndroidManifest.xml (for IP server)
+      - name: Enable cleartext HTTP traffic & network security config (for IP server)
         shell: bash
         run: |
           python3 - <<'PY'
           from pathlib import Path
+          import re
+
+          # 1. Create res/xml/network_security_config.xml allowing HTTP cleartext traffic
+          xml_dir = Path("frontend/src-tauri/gen/android/app/src/main/res/xml")
+          xml_dir.mkdir(parents=True, exist_ok=True)
+          nsc_path = xml_dir / "network_security_config.xml"
+          nsc_content = """<?xml version="1.0" encoding="utf-8"?>
+          <network-security-config>
+              <base-config cleartextTrafficPermitted="true">
+                  <trust-anchors>
+                      <certificates src="system" />
+                  </trust-anchors>
+              </base-config>
+              <domain-config cleartextTrafficPermitted="true">
+                  <domain includeSubdomains="true">48.193.41.5</domain>
+              </domain-config>
+          </network-security-config>
+          """
+          nsc_path.write_text(nsc_content, encoding="utf-8")
+          print("Wrote:", nsc_path)
+
+          # 2. Unconditionally patch AndroidManifest.xml (replacing ${usesCleartextTraffic} placeholder!)
           manifest = Path("frontend/src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           text = manifest.read_text(encoding="utf-8")
-          if 'android:usesCleartextTraffic=' not in text:
-              text = text.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
-              manifest.write_text(text, encoding="utf-8")
-              print("Patched AndroidManifest.xml with usesCleartextTraffic=true")
+
+          if re.search(r'android:usesCleartextTraffic="[^"]*"', text):
+              text = re.sub(
+                  r'android:usesCleartextTraffic="[^"]*"',
+                  'android:usesCleartextTraffic="true"',
+                  text,
+              )
           else:
-              print("usesCleartextTraffic already present")
+              text = text.replace(
+                  "<application",
+                  '<application android:usesCleartextTraffic="true"',
+                  1,
+              )
+
+          if re.search(r'android:networkSecurityConfig="[^"]*"', text):
+              text = re.sub(
+                  r'android:networkSecurityConfig="[^"]*"',
+                  'android:networkSecurityConfig="@xml/network_security_config"',
+                  text,
+              )
+          else:
+              text = text.replace(
+                  "<application",
+                  '<application android:networkSecurityConfig="@xml/network_security_config"',
+                  1,
+              )
+
+          manifest.write_text(text, encoding="utf-8")
+          assert 'android:usesCleartextTraffic="true"' in text, "Missing usesCleartextTraffic=true in AndroidManifest.xml!"
+          assert 'android:networkSecurityConfig="@xml/network_security_config"' in text, "Missing networkSecurityConfig in AndroidManifest.xml!"
+          print("=== Patched AndroidManifest.xml ===")
+          print(text)
+
+          # 3. Patch build.gradle.kts manifestPlaceholders fallback if present
+          gradle_path = Path("frontend/src-tauri/gen/android/app/build.gradle.kts")
+          if gradle_path.exists():
+              gtext = gradle_path.read_text(encoding="utf-8")
+              new_gtext = re.sub(
+                  r'(usesCleartextTraffic["\']?\s*\]\s*=\s*)["\']?false["\']?',
+                  r'\g<1>"true"',
+                  gtext,
+              )
+              if new_gtext != gtext:
+                  gradle_path.write_text(new_gtext, encoding="utf-8")
+                  print("Patched build.gradle.kts usesCleartextTraffic placeholder -> true")
+              else:
+                  print("build.gradle.kts had no usesCleartextTraffic=false placeholder to replace")
           PY
 
       - name: Build Android ARM64 release APK
         working-directory: frontend
-        run: VITE_API_BASE_URL="$API_URL" npm run tauri -- android build --apk --target aarch64
+        env:
+          VITE_API_BASE_URL: ${{ env.API_URL }}
+        run: |
+          npm run tauri -- android build --apk --target aarch64
+          grep -q "48.193.41.5" dist/assets/*.js && echo "Confirmed API URL 48.193.41.5 bundled in dist/assets/*.js"
 
       - name: Align and sign APK
         shell: bash
@@ -160,6 +227,20 @@ jobs:
             --ks-pass "pass:$KS_PASS" --key-pass "pass:$K_PASS" \
             --out "$OUT_APK" aligned.apk
           apksigner verify "$OUT_APK"
+
+          echo "=== Verifying compiled AndroidManifest.xml via aapt2 ==="
+          XMLTREE=$(aapt2 dump xmltree "$OUT_APK" --file AndroidManifest.xml)
+          echo "$XMLTREE" | grep -E "usesCleartextTraffic|networkSecurityConfig|INTERNET" || true
+          echo "$XMLTREE" | grep -qE 'usesCleartextTraffic.*(0xffffffff|true)' || {
+            echo "ERROR: Compiled APK does NOT have usesCleartextTraffic=true!"
+            exit 1
+          }
+          echo "$XMLTREE" | grep -q 'networkSecurityConfig' || {
+            echo "ERROR: Compiled APK does NOT have networkSecurityConfig!"
+            exit 1
+          }
+          echo "Verified: usesCleartextTraffic=true and networkSecurityConfig present in compiled APK."
+
           rm -f aligned.apk release.keystore
 
           SIZE_MB=$(du -m "$OUT_APK" | cut -f1)
