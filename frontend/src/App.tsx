@@ -35,6 +35,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  APP_VERSION,
   clearSession,
   createCategory,
   createNewWallet,
@@ -43,9 +44,11 @@ import {
   deleteTransactionOfflineFirst,
   deleteWallet,
   fetchChatHistory,
+  fetchLatestAppVersion,
   fetchSyncVersion,
   getSavedToken,
   getSavedUser,
+  isNewerSemver,
   requestOtp,
   saveSession,
   sendWowokChat,
@@ -57,6 +60,7 @@ import {
   updateWallet,
   uploadReceiptToWowok,
   verifyOtp,
+  type AppVersionInfo,
 } from "./api";
 import {
   exportTransactionsToCsv,
@@ -265,6 +269,11 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const lastVersionRef = useRef<string | null>(null);
 
+  // Cek pembaruan APK dari backend Rust (/api/app/version)
+  const [availableUpdate, setAvailableUpdate] = useState<AppVersionInfo | null>(null);
+  const [updateDismissed, setUpdateDismissed] = useState<boolean>(false);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+
   // Data Lokal (IndexedDB - bekerja 100% saat Offline!)
   const [wallets, setWallets] = useState<Wallet[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -356,6 +365,43 @@ export default function App() {
 
   // Paginasi Riwayat Transaksi Anti-Lemot
   const [visibleTxLimit, setVisibleTxLimit] = useState(50);
+
+  // Cek otomatis rilis APK terbaru saat online
+  useEffect(() => {
+    if (!isOnline) return;
+    let active = true;
+    fetchLatestAppVersion().then((info) => {
+      if (!active || !info) return;
+      if (isNewerSemver(APP_VERSION, info.latest_version)) {
+        setAvailableUpdate(info);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [isOnline]);
+
+  const handleManualUpdateCheck = useCallback(async () => {
+    if (checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const info = await fetchLatestAppVersion();
+      if (!info) {
+        showToast("Gagal memeriksa pembaruan (cek koneksi internet)");
+        return;
+      }
+      if (isNewerSemver(APP_VERSION, info.latest_version)) {
+        setAvailableUpdate(info);
+        setUpdateDismissed(false);
+        showToast(`Pembaruan SiWowok v${info.latest_version} tersedia!`);
+      } else {
+        setAvailableUpdate(null);
+        showToast(`SiWowok sudah versi terbaru (v${APP_VERSION})`);
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [checkingUpdate, showToast]);
 
   const reloadLocalData = useCallback(async () => {
     const [w, c, t, outboxCount] = await Promise.all([
@@ -1333,6 +1379,37 @@ export default function App() {
           <div className="watch-hide mb-4 px-4 py-3 rounded-2xl glass-card border-amber-400/40 bg-amber-500/10 text-amber-900 dark:text-amber-200 text-xs sm:text-sm">
             <strong>Mode Offline aktif.</strong> Catatan manual tetap tersimpan aman dan
             otomatis tersinkron begitu internet menyala.
+          </div>
+        )}
+
+        {availableUpdate && !updateDismissed && (
+          <div className="watch-hide mb-4 px-4 py-3 rounded-2xl glass-card flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-xs sm:text-sm font-bold text-[#0B0E14] dark:text-white truncate">
+                Pembaruan SiWowok v{availableUpdate.latest_version} tersedia
+              </div>
+              <div className="text-[11px] text-slate-600 dark:text-slate-300/80">
+                Versi saat ini v{APP_VERSION} &bull; Unduh APK terbaru langsung dari GitHub Releases
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <a
+                href={availableUpdate.apk_url || availableUpdate.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="glass-press glass-btn-primary px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap"
+              >
+                Unduh APK
+              </a>
+              <button
+                type="button"
+                onClick={() => setUpdateDismissed(true)}
+                aria-label="Tutup pemberitahuan update"
+                className="glass-press glass-btn p-1.5 rounded-xl text-slate-600 dark:text-slate-300 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -3076,6 +3153,19 @@ export default function App() {
                     <ChevronRight className="w-4 h-4 opacity-50" />
                   </button>
                 )}
+                <button
+                  type="button"
+                  onPointerDown={triggerGlassRipple}
+                  onClick={handleManualUpdateCheck}
+                  disabled={checkingUpdate || !isOnline}
+                  className="glass-press glass-tile w-full py-2.5 px-3.5 rounded-2xl text-xs font-semibold flex items-center justify-between cursor-pointer disabled:opacity-50"
+                >
+                  <span className="flex items-center gap-2">
+                    <RefreshCw className={`w-3.5 h-3.5 text-blue-500 ${checkingUpdate ? "animate-spin" : ""}`} />
+                    Cek Pembaruan (v{APP_VERSION})
+                  </span>
+                  <ChevronRight className="w-4 h-4 opacity-50" />
+                </button>
                 <button
                   type="button"
                   onPointerDown={triggerGlassRipple}
