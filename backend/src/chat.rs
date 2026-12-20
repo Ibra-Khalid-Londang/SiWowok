@@ -14,8 +14,8 @@ use crate::{
     models::{Category, Transaction, User, Wallet},
     transactions::{create_transaction_internal, CreateTransactionPayload},
     wowok_ai::{
-        call_llm_wowok, detect_confirm_command, format_rupiah, smart_local_fallback, ConfirmMode,
-        DraftTxItem, WowokIntent,
+        apply_anti_stalling_guardrail, call_llm_wowok, detect_confirm_command, format_rupiah,
+        smart_local_fallback, ConfirmMode, DraftTxItem, WowokIntent,
     },
     AppState,
 };
@@ -252,7 +252,7 @@ pub async fn execute_pending_confirmation(
 
             if remaining.is_empty() {
                 reply = format!(
-                    "Sip, udah kumasukin ke pembukuan ya (**{}**)! 📒",
+                    "Sip, udah kumasukin ke pembukuan ya (*{}*)! 📒",
                     format_rupiah(total_saved)
                 );
             } else {
@@ -262,7 +262,7 @@ pub async fn execute_pending_confirmation(
                     .map(|i| format!("{} ({})", i.description, format_rupiah(i.amount)))
                     .collect();
                 reply = format!(
-                    "Sip, yang barusan (**{}**) udah tersimpan!\n\nBtw masih ada catatan sebelumnya yang belum diputusin: **{}**. Mau ikut dicatat juga?",
+                    "Sip, yang barusan (*{}*) udah tersimpan!\n\nBtw masih ada catatan sebelumnya yang belum diputusin: *{}*. Mau ikut dicatat juga?",
                     format_rupiah(total_saved),
                     older_summary.join(", ")
                 );
@@ -299,7 +299,7 @@ pub async fn execute_pending_confirmation(
                     .await?;
             }
             reply = format!(
-                "Beres! Semuanya (**{} catatan**, total **{}**) udah masuk ke pembukuanmu.",
+                "Beres! Semuanya (*{} catatan*, total *{}*) udah masuk ke pembukuanmu.",
                 total_items,
                 format_rupiah(total_nominal)
             );
@@ -321,7 +321,7 @@ pub async fn execute_pending_confirmation(
                     .map(|i| format!("{} ({})", i.description, format_rupiah(i.amount)))
                     .collect();
                 reply = format!(
-                    "Oke yang barusan dibatalin. Tinggal catatan sebelumnya (**{}**), mau dicatat gak?",
+                    "Oke yang barusan dibatalin. Tinggal catatan sebelumnya (*{}*), mau dicatat gak?",
                     older_summary.join(", ")
                 );
             }
@@ -414,8 +414,10 @@ pub async fn process_wowok_turn(
 
     save_chat_log(&state.db, user_id, channel, "USER", &user_log_msg, None).await?;
 
-    // 1. Jika balasan singkat persis "Ya" / "Batal" / "Catat Semua", langsung eksekusi cepat
-    if receipt_image.is_none() {
+    let active_drafts = fetch_active_pending_drafts(&state.db, user_id).await?;
+
+    // 1. Jika ADA draft menggantung & balasan singkat persis "Ya" / "Batal" / "Catat Semua", langsung eksekusi cepat
+    if receipt_image.is_none() && !active_drafts.is_empty() {
         if let Some(cmd_mode) = detect_confirm_command(trimmed) {
             return execute_pending_confirmation(state, user_id, channel, cmd_mode).await;
         }
@@ -447,14 +449,14 @@ pub async fn process_wowok_turn(
     .fetch_all(&state.db)
     .await?;
 
-    let active_drafts = fetch_active_pending_drafts(&state.db, user_id).await?;
     let latest_pending_items = active_drafts.last().map(|d| d.items.as_slice());
 
     // 2. AI-FIRST BRAIN: Jika API Key tersedia (Gemini atau Groq), SEMUA pesan dipikirkan oleh LLM beneran!
-    // Jika belum ada API Key, gunakan smart_local_fallback yang sekarang paham koreksi, pemasukan, & konversi kurs.
+    // Ditambah guardrail deterministik anti-jawaban menunda/bloon.
     let intent: WowokIntent = if let Some(ref api_key) = state.config.gemini_api_key {
-        match call_llm_wowok(
+        let raw_intent = match call_llm_wowok(
             api_key,
+            &user.name,
             trimmed,
             receipt_image,
             &wallets,
@@ -477,9 +479,18 @@ pub async fn process_wowok_turn(
                     &recent_txs,
                     latest_pending_items,
                     user.default_wallet_id.as_deref(),
+                    &recent_chats,
                 )
             }
-        }
+        };
+        apply_anti_stalling_guardrail(
+            raw_intent,
+            trimmed,
+            &wallets,
+            &recent_txs,
+            &categories,
+            &recent_chats,
+        )
     } else if receipt_image.is_some() {
         WowokIntent::AskFinance {
             reply: "Foto struknya udah diterima dan langsung dihapus demi privasi, tapi fitur baca struk & AI pintar butuh `GEMINI_API_KEY` di file `.env` dulu ya Bos!".to_string(),
@@ -493,6 +504,7 @@ pub async fn process_wowok_turn(
             &recent_txs,
             latest_pending_items,
             user.default_wallet_id.as_deref(),
+            &recent_chats,
         )
     };
 

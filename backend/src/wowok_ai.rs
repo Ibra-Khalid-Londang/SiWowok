@@ -1,7 +1,10 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use chrono::{DateTime, FixedOffset, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::Duration;
 
 use crate::{
     error::{AppError, AppResult},
@@ -227,10 +230,15 @@ pub fn extract_indonesian_amount(segment: &str) -> Option<(i64, String)> {
     let lower = segment.to_lowercase();
 
     let slang_map = [
+        ("setengah juta", 500_000_i64),
+        ("sejuta", 1_000_000_i64),
         ("goceng", 5_000_i64),
+        ("seceng", 1_000_i64),
+        ("noceng", 2_000_i64),
         ("ceban", 10_000_i64),
         ("noban", 20_000_i64),
         ("goban", 50_000_i64),
+        ("gocap", 50_000_i64),
         ("cepek", 100_000_i64),
     ];
     for (word, val) in slang_map {
@@ -309,13 +317,217 @@ fn clean_description(raw: &str, tx_type: &str) -> String {
     }
 }
 
+fn wib_offset() -> FixedOffset {
+    FixedOffset::east_opt(7 * 3600).unwrap()
+}
+
+fn parse_to_wib(raw: &str) -> Option<DateTime<FixedOffset>> {
+    let wib = wib_offset();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.with_timezone(&wib));
+    }
+    let normalized = if !raw.ends_with('Z') && !raw.contains('+') {
+        format!("{}Z", raw.replace(' ', "T"))
+    } else {
+        raw.to_string()
+    };
+    DateTime::parse_from_rfc3339(&normalized)
+        .ok()
+        .map(|dt| dt.with_timezone(&wib))
+}
+
+fn build_live_financial_context(
+    user_name: &str,
+    wallets: &[Wallet],
+    categories: &[Category],
+    recent_txs: &[Transaction],
+    default_wallet_id: Option<&str>,
+) -> String {
+    let now_wib = Utc::now().with_timezone(&wib_offset());
+    let today_str = now_wib.format("%Y-%m-%d").to_string();
+    let month_str = now_wib.format("%Y-%m").to_string();
+    let now_label = now_wib.format("%Y-%m-%d %H:%M WIB").to_string();
+
+    let total_balance: i64 = wallets.iter().map(|w| w.balance).sum();
+
+    let wallet_map: HashMap<&str, &str> = wallets
+        .iter()
+        .map(|w| (w.id.as_str(), w.name.as_str()))
+        .collect();
+    let cat_map: HashMap<&str, &str> = categories
+        .iter()
+        .map(|c| (c.id.as_str(), c.name.as_str()))
+        .collect();
+
+    let mut today_inc = 0i64;
+    let mut today_exp = 0i64;
+    let mut month_inc = 0i64;
+    let mut month_exp = 0i64;
+    let mut cat_totals: HashMap<String, i64> = HashMap::new();
+
+    for t in recent_txs {
+        let tx_date_wib = parse_to_wib(&t.tx_date)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| t.tx_date.chars().take(10).collect());
+        let tx_month_wib = tx_date_wib.get(0..7).unwrap_or("");
+
+        if tx_date_wib == today_str {
+            if t.tx_type == "INCOME" {
+                today_inc += t.amount;
+            } else if t.tx_type == "EXPENSE" {
+                today_exp += t.amount;
+            }
+        }
+        if tx_month_wib == month_str {
+            if t.tx_type == "INCOME" {
+                month_inc += t.amount;
+            } else if t.tx_type == "EXPENSE" {
+                month_exp += t.amount;
+                let cname = t
+                    .category_id
+                    .as_deref()
+                    .and_then(|cid| cat_map.get(cid).copied())
+                    .unwrap_or("Lainnya");
+                *cat_totals.entry(cname.to_string()).or_insert(0) += t.amount;
+            }
+        }
+    }
+
+    let wallet_lines: Vec<String> = wallets
+        .iter()
+        .map(|w| {
+            let def_tag = if default_wallet_id == Some(w.id.as_str()) {
+                " [DEFAULT]"
+            } else {
+                ""
+            };
+            format!(
+                "• {}{} ({}) | id={} | Saldo: {}",
+                w.name,
+                def_tag,
+                w.wallet_type,
+                w.id,
+                format_rupiah(w.balance)
+            )
+        })
+        .collect();
+
+    let category_lines: Vec<String> = categories
+        .iter()
+        .map(|c| format!("• {} [{}] | id={}", c.name, c.kind, c.id))
+        .collect();
+
+    let mut top_cats: Vec<(String, i64)> = cat_totals.into_iter().collect();
+    top_cats.sort_by(|a, b| b.1.cmp(&a.1));
+    let top_cat_lines: Vec<String> = top_cats
+        .iter()
+        .take(5)
+        .map(|(name, amt)| {
+            let pct = if month_exp > 0 {
+                ((*amt as f64) * 100.0 / (month_exp as f64)).round() as i64
+            } else {
+                0
+            };
+            format!("• {}: {} ({}%)", name, format_rupiah(*amt), pct)
+        })
+        .collect();
+
+    let tx_lines: Vec<String> = recent_txs
+        .iter()
+        .take(20)
+        .map(|t| {
+            let dt_label = parse_to_wib(&t.tx_date)
+                .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| t.tx_date.chars().take(10).collect());
+            let wname = wallet_map
+                .get(t.wallet_id.as_str())
+                .copied()
+                .unwrap_or("Dompet");
+            let cname = t
+                .category_id
+                .as_deref()
+                .and_then(|cid| cat_map.get(cid).copied())
+                .unwrap_or(if t.tx_type == "TRANSFER" {
+                    "Transfer"
+                } else {
+                    "Lainnya"
+                });
+            let dst = t
+                .target_wallet_id
+                .as_deref()
+                .and_then(|tid| wallet_map.get(tid).copied())
+                .map(|n| format!(" -> {}", n))
+                .unwrap_or_default();
+            format!(
+                "• [{}] {} | {} | {} ({}{}) | {}",
+                dt_label,
+                t.tx_type,
+                format_rupiah(t.amount),
+                t.description,
+                wname,
+                dst,
+                cname
+            )
+        })
+        .collect();
+
+    let month_net = month_inc - month_exp;
+    format!(
+        "Waktu sekarang: {now_label}\n\
+Nama pengguna: {user_name}\n\
+TOTAL SALDO SELURUH DOMPET: {total_bal}\n\
+\n\
+Arus Kas Hari Ini ({today_str}):\n\
+• Masuk: {t_inc} | Keluar: {t_exp}\n\
+\n\
+Arus Kas Bulan Ini ({month_str}):\n\
+• Masuk: {m_inc} | Keluar: {m_exp} | Selisih: {m_sign}{m_net}\n\
+\n\
+Top Kategori Pengeluaran Bulan Ini:\n{top_cats}\n\
+\n\
+Daftar Dompet:\n{wallets_txt}\n\
+\n\
+Daftar Kategori:\n{cats_txt}\n\
+\n\
+20 Transaksi Terakhir:\n{txs_txt}",
+        total_bal = format_rupiah(total_balance),
+        t_inc = format_rupiah(today_inc),
+        t_exp = format_rupiah(today_exp),
+        m_inc = format_rupiah(month_inc),
+        m_exp = format_rupiah(month_exp),
+        m_sign = if month_net >= 0 { "+" } else { "-" },
+        m_net = format_rupiah(month_net.abs()),
+        top_cats = if top_cat_lines.is_empty() {
+            "• Belum ada pengeluaran bulan ini".to_string()
+        } else {
+            top_cat_lines.join("\n")
+        },
+        wallets_txt = if wallet_lines.is_empty() {
+            "• Belum ada dompet".to_string()
+        } else {
+            wallet_lines.join("\n")
+        },
+        cats_txt = if category_lines.is_empty() {
+            "• Belum ada kategori".to_string()
+        } else {
+            category_lines.join("\n")
+        },
+        txs_txt = if tx_lines.is_empty() {
+            "• Belum ada transaksi tercatat".to_string()
+        } else {
+            tx_lines.join("\n")
+        }
+    )
+}
+
 /// Panggil LLM (Gemini Interactions API v1beta ATAU Groq OpenAI-compatible API jika memakai key `gsk_...`)
 /// Sekarang AI menerima:
-/// 1. Riwayat obrolan terakhir (agar nyambung & luwes!)
-/// 2. Draft yang sedang menggantung (agar paham kalau user bilang "Bukan keluar, tapi masukkan" / ralat!)
-/// 3. Data dompet & transaksi asli
+/// 1. Ringkasan keuangan real-time lengkap (WIB, saldo total, dompet ter-resolve, arus kas hari ini & bulan ini)
+/// 2. Riwayat obrolan terakhir (agar nyambung & luwes!)
+/// 3. Draft yang sedang menggantung (agar paham koreksi / ralat!)
 pub async fn call_llm_wowok(
     api_key: &str,
+    user_name: &str,
     user_text: &str,
     receipt_image: Option<(&[u8], &str)>,
     wallets: &[Wallet],
@@ -325,43 +537,18 @@ pub async fn call_llm_wowok(
     latest_pending_items: Option<&[DraftTxItem]>,
     default_wallet_id: Option<&str>,
 ) -> AppResult<WowokIntent> {
-    let wallet_list: Vec<Value> = wallets
-        .iter()
-        .map(|w| {
-            json!({
-                "id": w.id,
-                "name": w.name,
-                "type": w.wallet_type,
-                "balance": w.balance,
-                "is_default": default_wallet_id == Some(w.id.as_str())
-            })
-        })
-        .collect();
-
-    let category_list: Vec<Value> = categories
-        .iter()
-        .map(|c| json!({ "id": c.id, "name": c.name, "kind": c.kind }))
-        .collect();
-
-    let tx_history: Vec<Value> = recent_txs
-        .iter()
-        .take(25)
-        .map(|t| {
-            json!({
-                "date": t.tx_date,
-                "type": t.tx_type,
-                "amount": t.amount,
-                "description": t.description,
-                "wallet_id": t.wallet_id,
-                "category_id": t.category_id
-            })
-        })
-        .collect();
+    let live_snapshot = build_live_financial_context(
+        user_name,
+        wallets,
+        categories,
+        recent_txs,
+        default_wallet_id,
+    );
 
     let chat_context: Vec<String> = recent_chats
         .iter()
         .rev()
-        .take(8)
+        .take(10)
         .rev()
         .map(|(sender, msg)| format!("{}: {}", sender, msg.replace('\n', " ")))
         .collect();
@@ -371,45 +558,46 @@ pub async fn call_llm_wowok(
         .unwrap_or_else(|| "null".into());
 
     let system_instruction = format!(
-        r#"Kamu adalah "Wowok" (dipanggil "Wok"), asisten keuangan pribadi di WhatsApp yang pintar, santai, luwes kayak teman dekat, sedikit usil/cerewet kalau user boros, tapi sangat cerdas menangkap maksud manusia.
+        r#"Kamu adalah "Wowok" ("Wok"), asisten keuangan pribadi di WhatsApp & aplikasi SiWowok yang super pintar, cepat, akurat, santai, dan enak diajak ngobrol seperti teman dekat yang jago ngatur uang.
 
-GAYA BICARA (WAJIB):
-- Bicara alami, mengalir, variatif, TIDAK KAKU, dan JANGAN pakai kalimat template yang berulang-ulang.
-- JANGAN PERNAH mengarang contoh barang yang tidak diucapkan user! Bicara sesuai konteks yang sedang diobrolkan user saja.
-- Singkat, jelas, enak dibaca di layar HP WhatsApp.
+ATURAN MUTLAK (WAJIB DIPATUHI):
+1. DILARANG KERAS menjawab kalimat menunda/menggantung seperti "sebentar", "bentar", "cek dulu", "lagi cek", "gw cek dulu", "lihat dulu", "tunggu ya". Kamu HANYA punya 1 kali balasan dan SELURUH data live sudah ada di RINGKASAN_KEUANGAN_REALTIME di bawah. LANGSUNG tampilkan jawaban & angka Rupiahnya sekarang juga!
+2. PAHAMI KONTEKS BALASAN SINGKAT: Jika pesan terakhirmu (WOWOK) di KONTEKS OBROLAN TERAKHIR menawarkan info (misal "masih penasaran sama saldomu?" / "mau cek saldo atau pengeluaran?") lalu user menjawab singkat ("masih", "iya", "ya", "mau", "boleh", "gas", "lanjut"), LANGSUNG tampilkan rincian saldo/info yang tadi ditawarkan — JANGAN bertanya balik lagi!
+3. WAJIB ANGKA AKURAT: Untuk setiap pertanyaan saldo, sisa uang, pengeluaran, pemasukan, rekap, atau transaksi terakhir, WAJIB sebut angka persis `Rp...` dari RINGKASAN_KEUANGAN_REALTIME. Jangan pernah mengarang nominal!
+4. GAYA BICARA & FORMAT HP/WA:
+   - Alami, luwes, ringkas, variatif, tidak kaku, tidak cerewet berlebihan.
+   - Pakai `*tebal*` (1 bintang, BUKAN 2 bintang) dan bullet `•`.
+   - JANGAN pernah mengarang contoh barang yang tidak diucapkan user.
+5. PINTAR BAHASA HARIAN & SLANG INDONESIA:
+   - Pahami: `rb`/`ribu`/`k`, `jt`/`juta`, `seceng` (1.000), `noceng` (2.000), `goceng` (5.000), `ceban` (10.000), `noban` (20.000), `goban`/`gocap` (50.000), `cepek` (100.000), `setengah juta` (500.000), `sejuta` (1.000.000).
+   - "187rb tambah", "masuk 500rb", "isi saldo 200k", "dapet 100rb", "dikasih 50rb", "gajian 4jt" -> `INCOME` (Pemasukan).
+   - "keluar", "beli", "bayar", "jajan", atau barang/jasa + harga -> `EXPENSE`.
+   - "topup X dari Y", "pindahin dari X ke Y", "tarik tunai dari X" -> `TRANSFER`.
+   - Jika dompet tidak disebut, pakai dompet `[DEFAULT]`.
 
-KEMAMPUAN & INTENT (Pilih satu `intent` yang paling tepat):
-1. `RECORD_TRANSACTIONS`: User ingin mencatat uang masuk, keluar, atau pindah saldo baru (atau mengirim foto struk).
-   - Pahami bahasa singkat/gaul: "187rb tambah", "masuk 500rb", "isi saldo 200k" -> itu `INCOME` (Pemasukan), BUKAN pengeluaran!
-   - Kalau ada kata "keluar", "beli", "bayar", "jajan", atau menyebut barang/makanan + harga -> `EXPENSE`.
-   - Kalau "topup X dari Y" atau "pindahin dari X ke Y" -> `TRANSFER`.
-   - Jika dompet tidak disebut, pakai dompet `is_default: true`.
-2. `UPDATE_LATEST_DRAFT`: Jika `DRAFT_MENGGANTUNG_SAAT_INI` tidak null, dan pesan user berisi KOREKSI/RALAT atas draft tersebut (contoh: "bukan keluar, tapi masukkan", "eh salah itu masuk ke BCA", "ganti nominalnya jadi 150rb", "namanya ganti gaji"). Kembalikan seluruh `items` draft yang sudah diperbaiki di field `items`!
-3. `CONFIRM_ACTION`: Jika user menyetujui/membatalkan draft yang sedang menggantung dengan kalimat bebas (contoh: "udah bener masukin aja", "oke gas catet", "gak jadi deh hapus aja", "simpan semuanya"). Isi `confirm_mode` dengan salah satu: `CONFIRM_LATEST`, `CONFIRM_ALL`, `CANCEL_LATEST`, `CANCEL_OLDER`, `CANCEL_ALL`.
-4. `ASK_FINANCE`: Segala pertanyaan, diskusi, audit, atau hitungan seputar UANG & KEUANGAN!
-   - Termasuk cek saldo, uang habis ke mana, rekap pengeluaran, tips hemat atas saldonya, MAUPUN hitungan/konversi uang seperti "Duitku 2jt kalau dijadiin dolar berapa?" (gunakan estimasi kurs terkini yang wajar dan jelaskan dengan santai!).
-5. `GREETING`: Sapaan santai ("wok", "halo", "pagi") — balas akrab dan natural tanpa ngasih daftar contoh kaku.
-6. `OUT_OF_SCOPE`: HANYA untuk topik yang 100% tidak ada hubungannya sama sekali dengan uang/keuangan/ekonomi pribadi (misal: gosip politik, siapa presiden/tokoh, PR sejarah/biologi, coding, resep masak). Tolak dengan gaya santai & lucu tanpa menjawab faktanya.
+PILIH SATU `intent` YANG PALING TEPAT:
+1. `RECORD_TRANSACTIONS`: User mencatat uang masuk/keluar/transfer baru atau mengirim foto struk. Isi `items` dengan `wallet_id` / `target_wallet_id` / `category_id` yang sesuai dari daftar id di bawah.
+2. `UPDATE_LATEST_DRAFT`: Jika `DRAFT_MENGGANTUNG_SAAT_INI` tidak null dan user mengoreksi draft (misal: "bukan keluar tapi masuk", "harusnya BCA", "ralat jadi 150rb"). Kembalikan seluruh `items` yang sudah diperbaiki.
+3. `CONFIRM_ACTION`: Jika `DRAFT_MENGGANTUNG_SAAT_INI` tidak null dan user menyetujui/membatalkan draft. Isi `confirm_mode`: `CONFIRM_LATEST` | `CONFIRM_ALL` | `CANCEL_LATEST` | `CANCEL_OLDER` | `CANCEL_ALL`.
+4. `ASK_FINANCE`: Semua pertanyaan saldo, cek dompet, rekap hari ini/bulan ini, pengeluaran terbesar, analisis hemat, konversi mata uang, target tabungan, atau lanjutan obrolan yang meminta info keuangan.
+5. `GREETING`: Sapaan santai saja ("halo", "wok", "pagi") tanpa meminta info saldo/catatan. Balas singkat akrab (boleh sekilas sebut total saldo).
+6. `OUT_OF_SCOPE`: HANYA untuk topik yang 100% di luar uang/keuangan (gosip politik, PR sekolah, coding, resep masak). Tolak santai & lucu tanpa menjawab faktanya.
 
-DATA DOMPET USER:
+=== RINGKASAN_KEUANGAN_REALTIME ===
 {}
 
-DATA KATEGORI USER:
+=== DRAFT_MENGGANTUNG_SAAT_INI ===
 {}
 
-RIWAYAT TRANSAKSI TERAKHIR:
-{}
-
-DRAFT_MENGGANTUNG_SAAT_INI:
-{}
-
-KONTEKS OBROLAN TERAKHIR:
+=== KONTEKS OBROLAN TERAKHIR ===
 {}"#,
-        serde_json::to_string(&wallet_list).unwrap_or_default(),
-        serde_json::to_string(&category_list).unwrap_or_default(),
-        serde_json::to_string(&tx_history).unwrap_or_default(),
+        live_snapshot,
         pending_json,
-        chat_context.join("\n")
+        if chat_context.is_empty() {
+            "(awal percakapan)".to_string()
+        } else {
+            chat_context.join("\n")
+        }
     );
 
     let parsed: Value = if api_key.starts_with("gsk_") && receipt_image.is_none() {
@@ -543,8 +731,16 @@ async fn call_gemini_json(
         json!(user_text)
     };
 
-    let client = reqwest::Client::new();
-    let models = ["gemini-3.5-flash-lite", "gemini-4-hydrogen"];
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| AppError::Internal(format!("Gagal membangun HTTP client Gemini: {}", e)))?;
+    let models = [
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-lite",
+    ];
     let mut last_err = String::new();
     let mut resp_json_opt: Option<Value> = None;
 
@@ -561,15 +757,26 @@ async fn call_gemini_json(
             }
         });
 
-        let resp = client
+        let send_res = client
             .post("https://generativelanguage.googleapis.com/v1beta/interactions")
             .header("x-goog-api-key", api_key)
             .header("Api-Revision", "2026-05-20")
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("Gagal menghubungi Gemini API: {}", e)))?;
+            .await;
+
+        let resp = match send_res {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Gemini ({}) transport error: {}", model_name, e);
+                if idx + 1 < models.len() {
+                    tracing::warn!("{} — fallback ke model {}...", last_err, models[idx + 1]);
+                    continue;
+                }
+                return Err(AppError::Internal(last_err));
+            }
+        };
 
         if resp.status().is_success() {
             let parsed_json: Value = resp
@@ -581,11 +788,12 @@ async fn call_gemini_json(
         }
 
         let status = resp.status();
+        let code = status.as_u16();
         let err_text = resp.text().await.unwrap_or_default();
         last_err = format!("Gemini ({}) status {}: {}", model_name, status, err_text);
 
-        // Jika model utama kena spike (503) atau rate limit (429), otomatis fallback ke model kedua
-        if (status.as_u16() == 503 || status.as_u16() == 429) && idx + 1 < models.len() {
+        // Otomatis fallback ke model berikutnya saat spike/rate-limit/error sementara/model tidak ditemukan
+        if matches!(code, 503 | 429 | 500 | 502 | 504 | 404) && idx + 1 < models.len() {
             tracing::warn!("{} — otomatis mencoba model cadangan {}...", last_err, models[idx + 1]);
             continue;
         }
@@ -746,8 +954,131 @@ fn parse_llm_json_to_intent(
     }
 }
 
+fn is_short_affirmative_reply(text: &str) -> bool {
+    let clean = text
+        .trim()
+        .trim_matches(|c: char| c == '!' || c == '.' || c == '?')
+        .trim()
+        .to_lowercase();
+    matches!(
+        clean.as_str(),
+        "masih"
+            | "iya"
+            | "ya"
+            | "mau"
+            | "boleh"
+            | "gas"
+            | "lanjut"
+            | "coba"
+            | "oke"
+            | "ok"
+            | "yoi"
+            | "yap"
+            | "sip"
+    )
+}
+
+fn last_bot_offered_finance_info(recent_chats: &[(String, String)]) -> Option<String> {
+    let (sender, msg) = recent_chats.iter().rev().find(|(s, _)| s == "WOWOK")?;
+    let _ = sender;
+    let low = msg.to_lowercase();
+    if low.contains("saldo")
+        || low.contains("pengeluaran")
+        || low.contains("pemasukan")
+        || low.contains("rekap")
+        || low.contains("dompet")
+    {
+        Some(low)
+    } else {
+        None
+    }
+}
+
+/// Guardrail deterministik anti-jawaban "bloon" / menunda:
+/// Jika LLM menjawab kalimat menunda ("sebentar gw cek dulu...") atau gagal menyertakan angka Rp
+/// pada pertanyaan saldo/keuangan/follow-up singkat, otomatis ganti dengan ringkasan real-time akurat!
+pub fn apply_anti_stalling_guardrail(
+    intent: WowokIntent,
+    user_text: &str,
+    wallets: &[Wallet],
+    recent_txs: &[Transaction],
+    categories: &[Category],
+    recent_chats: &[(String, String)],
+) -> WowokIntent {
+    let reply_text = match &intent {
+        WowokIntent::AskFinance { reply } | WowokIntent::Greeting { reply } => reply.as_str(),
+        _ => return intent,
+    };
+
+    let has_rupiah = reply_text.contains("Rp");
+    if has_rupiah {
+        return intent;
+    }
+
+    let reply_low = reply_text.to_lowercase();
+    let user_low = user_text.trim().to_lowercase();
+
+    let stalling_cues = [
+        "sebentar",
+        "bentar",
+        "cek dulu",
+        "ngecek",
+        "lihat dulu",
+        "tunggu",
+        "sedang cek",
+        "lagi cek",
+        "gw cek",
+        "gue cek",
+        "aku cek",
+    ];
+    let is_stalling = stalling_cues.iter().any(|c| reply_low.contains(c));
+
+    let finance_query_cues = [
+        "saldo",
+        "uangku",
+        "duitku",
+        "sisa uang",
+        "sisa duit",
+        "pengeluaran",
+        "pemasukan",
+        "rekap",
+        "ringkasan",
+        "audit",
+        "habis",
+        "boros",
+        "transaksi terakhir",
+        "hari ini",
+        "bulan ini",
+    ];
+    let is_finance_query = finance_query_cues.iter().any(|c| user_low.contains(c));
+
+    let offered_ctx = last_bot_offered_finance_info(recent_chats);
+    let is_affirmative_followup =
+        is_short_affirmative_reply(user_text) && offered_ctx.is_some();
+
+    if is_stalling || is_finance_query || is_affirmative_followup {
+        let audit_question = if is_finance_query {
+            user_text.to_string()
+        } else if let Some(prev) = offered_ctx {
+            if prev.contains("pengeluaran") && !prev.contains("saldo") {
+                "rekap pengeluaran".to_string()
+            } else {
+                "cek saldo".to_string()
+            }
+        } else {
+            "cek saldo".to_string()
+        };
+
+        return WowokIntent::AskFinance {
+            reply: answer_finance_audit_locally(&audit_question, wallets, recent_txs, categories),
+        };
+    }
+
+    intent
+}
+
 // =========================================================================
-// FALLBACK CERDAS LOKAL (Hanya jalan jika GEMINI_API_KEY belum diisi di .env)
+// FALLBACK CERDAS LOKAL (Hanya jalan jika GEMINI_API_KEY belum diisi / error)
 // =========================================================================
 
 pub fn smart_local_fallback(
@@ -758,8 +1089,23 @@ pub fn smart_local_fallback(
     recent_txs: &[Transaction],
     latest_pending: Option<&[DraftTxItem]>,
     default_wallet_id: Option<&str>,
+    recent_chats: &[(String, String)],
 ) -> WowokIntent {
     let lower = text.trim().to_lowercase();
+
+    // 0. Follow-up afirmatif singkat (misal bot tanya "mau cek saldo?" -> user balas "masih"/"iya"/"mau")
+    if latest_pending.is_none() && is_short_affirmative_reply(text) {
+        if let Some(prev) = last_bot_offered_finance_info(recent_chats) {
+            let q = if prev.contains("pengeluaran") && !prev.contains("saldo") {
+                "rekap pengeluaran"
+            } else {
+                "cek saldo"
+            };
+            return WowokIntent::AskFinance {
+                reply: answer_finance_audit_locally(q, wallets, recent_txs, categories),
+            };
+        }
+    }
 
     // 1. Cek apakah user sedang MENGOREKSI draft yang sedang menggantung!
     // Contoh: "Bukan keluar, tapi masukkan", "salah, harusnya pemasukan", "pindah ke BCA", "ganti jadi 150rb"
@@ -932,7 +1278,7 @@ pub fn smart_local_fallback(
         let total_bal: i64 = wallets.iter().map(|w| w.balance).sum();
         return WowokIntent::Greeting {
             reply: format!(
-                "Oi {}! Aku siap nih. Total saldo tercatatmu sekarang **{}**. Ada uang masuk/keluar baru atau mau cek dompet?",
+                "Oi {}! Aku siap nih. Total saldo tercatatmu sekarang *{}*. Ada uang masuk/keluar baru atau mau cek dompet?",
                 user_name,
                 format_rupiah(total_bal)
             ),
@@ -1092,7 +1438,36 @@ pub fn answer_finance_audit_locally(
     recent_txs: &[Transaction],
     categories: &[Category],
 ) -> String {
+    let now_wib = Utc::now().with_timezone(&wib_offset());
+    let today_str = now_wib.format("%Y-%m-%d").to_string();
+    let month_str = now_wib.format("%Y-%m").to_string();
+
     let total_balance: i64 = wallets.iter().map(|w| w.balance).sum();
+    let mut today_inc = 0i64;
+    let mut today_exp = 0i64;
+    let mut month_inc = 0i64;
+    let mut month_exp = 0i64;
+
+    for t in recent_txs {
+        let d_wib = parse_to_wib(&t.tx_date)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| t.tx_date.chars().take(10).collect());
+        if d_wib == today_str {
+            if t.tx_type == "INCOME" {
+                today_inc += t.amount;
+            } else if t.tx_type == "EXPENSE" {
+                today_exp += t.amount;
+            }
+        }
+        if d_wib.starts_with(&month_str) {
+            if t.tx_type == "INCOME" {
+                month_inc += t.amount;
+            } else if t.tx_type == "EXPENSE" {
+                month_exp += t.amount;
+            }
+        }
+    }
+
     let total_exp: i64 = recent_txs
         .iter()
         .filter(|t| t.tx_type == "EXPENSE")
@@ -1109,20 +1484,59 @@ pub fn answer_finance_audit_locally(
         .map(|w| format!("• {}: *{}*", w.name, format_rupiah(w.balance)))
         .collect();
 
+    let lower = question.to_lowercase();
+
+    // Cek pertanyaan saldo spesifik 1 dompet (misal "saldo BCA berapa")
+    let specific_wallet = wallets.iter().find(|w| {
+        let wn = w.name.to_lowercase();
+        let short_match = (wn.contains("bca") && lower.contains("bca"))
+            || (wn.contains("bri") && lower.contains("bri"))
+            || (wn.contains("bni") && lower.contains("bni"))
+            || (wn.contains("bsi") && lower.contains("bsi"))
+            || (wn.contains("mandiri") && lower.contains("mandiri"))
+            || (wn.contains("dana") && lower.contains("dana"))
+            || (wn.contains("ovo") && lower.contains("ovo"))
+            || (wn.contains("gopay") && lower.contains("gopay"))
+            || (wn.contains("shopee") && (lower.contains("shopee") || lower.contains("spay")))
+            || (wn.contains("tunai") && (lower.contains("tunai") || lower.contains("cash")));
+        lower.contains(&wn) || short_match
+    });
+
+    if let Some(w) = specific_wallet {
+        if lower.contains("saldo") || lower.contains("sisa") || lower.contains("berapa") {
+            return format!(
+                "Saldo *{}* kamu sekarang *{}*.\n\nTotal seluruh dompet: *{}*\n{}",
+                w.name,
+                format_rupiah(w.balance),
+                format_rupiah(total_balance),
+                wallet_lines.join("\n")
+            );
+        }
+    }
+
     if recent_txs.is_empty() {
         return format!(
-            "Belum ada transaksi yang tersimpan di pembukuanmu sejauh ini.\n\nTotal saldo sekarang *{}*:\n{}",
+            "Total saldo kamu sekarang *{}*:\n{}\n\n_Belum ada transaksi yang tercatat sejauh ini._",
             format_rupiah(total_balance),
             wallet_lines.join("\n")
         );
     }
 
-    let lower = question.to_lowercase();
-    if lower.contains("saldo") && !lower.contains("habis") && !lower.contains("kemana") && !lower.contains("ke mana") {
+    let is_spend_focus = lower.contains("habis")
+        || lower.contains("kemana")
+        || lower.contains("ke mana")
+        || lower.contains("pengeluaran")
+        || lower.contains("boros");
+
+    if !is_spend_focus {
         return format!(
-            "Total saldomu sekarang *{}*:\n{}\n\n_(Total masuk: {} • Total keluar: {})_",
+            "Total saldomu sekarang *{}*:\n{}\n\n*Hari ini (WIB):* Masuk {} • Keluar {}\n*Bulan ini:* Masuk {} • Keluar {}\n_(Total tercatat: Masuk {} • Keluar {})_",
             format_rupiah(total_balance),
             wallet_lines.join("\n"),
+            format_rupiah(today_inc),
+            format_rupiah(today_exp),
+            format_rupiah(month_inc),
+            format_rupiah(month_exp),
             format_rupiah(total_inc),
             format_rupiah(total_exp)
         );
@@ -1136,8 +1550,8 @@ pub fn answer_finance_audit_locally(
 
     if expense_txs.is_empty() {
         return format!(
-            "Sejauh ini belum ada pengeluaran sama sekali (baru ada pemasukan *{}*).\n\nSisa saldomu *{}*:\n{}",
-            format_rupiah(total_inc),
+            "Belum ada pengeluaran tercatat (pemasukan bulan ini *{}*).\n\nTotal saldomu *{}*:\n{}",
+            format_rupiah(month_inc),
             format_rupiah(total_balance),
             wallet_lines.join("\n")
         );
@@ -1151,7 +1565,9 @@ pub fn answer_finance_audit_locally(
             .and_then(|cid| categories.iter().find(|c| &c.id == cid))
             .map(|c| c.name.as_str())
             .unwrap_or("Lainnya");
-        let date_short = t.tx_date.get(0..10).unwrap_or(&t.tx_date);
+        let date_short = parse_to_wib(&t.tx_date)
+            .map(|d| d.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| t.tx_date.chars().take(10).collect());
         tx_lines.push(format!(
             "{}. *{}* — {} ({}, {})",
             idx + 1,
@@ -1163,8 +1579,9 @@ pub fn answer_finance_audit_locally(
     }
 
     format!(
-        "Nih rincian pengeluaran terakhirmu (Total keluar *{}*):\n\n{}\n\n💰 Sisa saldo sekarang (*{}*):\n{}",
-        format_rupiah(total_exp),
+        "Rincian pengeluaran terakhirmu (Keluar hari ini *{}*, bulan ini *{}*):\n\n{}\n\nSisa saldo sekarang (*{}*):\n{}",
+        format_rupiah(today_exp),
+        format_rupiah(month_exp),
         tx_lines.join("\n"),
         format_rupiah(total_balance),
         wallet_lines.join("\n")
@@ -1282,6 +1699,9 @@ mod tests {
         assert_eq!(extract_indonesian_amount("15rb parkir").unwrap().0, 15_000);
         assert_eq!(extract_indonesian_amount("gajian 5 juta").unwrap().0, 5_000_000);
         assert_eq!(extract_indonesian_amount("1.5jt bonus").unwrap().0, 1_500_000);
+        assert_eq!(extract_indonesian_amount("nabung setengah juta").unwrap().0, 500_000);
+        assert_eq!(extract_indonesian_amount("gaji sejuta").unwrap().0, 1_000_000);
+        assert_eq!(extract_indonesian_amount("bensin gocap").unwrap().0, 50_000);
         assert_eq!(extract_indonesian_amount("halo apa kabar"), None);
     }
 
@@ -1324,6 +1744,7 @@ mod tests {
             &[],
             None,
             Some("w-cash"),
+            &[],
         );
         match exp {
             WowokIntent::RecordTransactions { items, .. } => {
@@ -1342,6 +1763,7 @@ mod tests {
             &[],
             None,
             Some("w-cash"),
+            &[],
         );
         match inc {
             WowokIntent::RecordTransactions { items, .. } => {
@@ -1361,6 +1783,7 @@ mod tests {
             &[],
             None,
             Some("w-cash"),
+            &[],
         );
         match multi {
             WowokIntent::RecordTransactions { items, .. } => {
@@ -1400,6 +1823,7 @@ mod tests {
             &txs,
             None,
             Some("w-cash"),
+            &[],
         );
         assert!(matches!(greet, WowokIntent::Greeting { .. }));
 
@@ -1409,5 +1833,66 @@ mod tests {
             answer_finance_audit_locally("ke mana uangku habis?", &wallets, &txs, &categories);
         assert!(spend_audit.contains("Makan Malam"));
         assert!(spend_audit.contains("Rp40.000"));
+
+        let bca_audit = answer_finance_audit_locally("saldo BCA berapa?", &wallets, &txs, &categories);
+        assert!(bca_audit.contains("Rekening BCA"));
+        assert!(bca_audit.contains("Rp1.500.000"));
+    }
+
+    #[test]
+    fn anti_stalling_guardrail_replaces_stalling_and_followup_replies() {
+        let wallets = sample_wallets();
+        let categories = sample_categories();
+
+        // 1. User says "Cek saldo", LLM replies stalling sentence with no Rp amount
+        let stalled = WowokIntent::AskFinance {
+            reply: "Sebentar ya Bos, gw cek dulu total saldo lu sekarang.".to_string(),
+        };
+        let fixed = apply_anti_stalling_guardrail(stalled, "Cek saldo", &wallets, &[], &categories, &[]);
+        match fixed {
+            WowokIntent::AskFinance { reply } => {
+                assert!(reply.contains("Rp1.850.000"), "got: {}", reply);
+                assert!(reply.contains("Rekening BCA"), "got: {}", reply);
+            }
+            other => panic!("expected AskFinance, got {:?}", other),
+        }
+
+        // 2. Previous bot msg offered saldo, user says "Masih", LLM replies without Rp
+        let history = vec![
+            ("USER".to_string(), "Wok".to_string()),
+            (
+                "WOWOK".to_string(),
+                "Yo! Masih penasaran sama saldomu atau ada yang mau dicatet nih?".to_string(),
+            ),
+        ];
+        let vague_followup = WowokIntent::AskFinance {
+            reply: "Santai aja, Bos. Mau lanjut cek saldo atau catat sesuatu nih?".to_string(),
+        };
+        let fixed_followup = apply_anti_stalling_guardrail(
+            vague_followup,
+            "Masih",
+            &wallets,
+            &[],
+            &categories,
+            &history,
+        );
+        match fixed_followup {
+            WowokIntent::AskFinance { reply } => {
+                assert!(reply.contains("Rp1.850.000"), "got: {}", reply);
+            }
+            other => panic!("expected AskFinance, got {:?}", other),
+        }
+
+        // 3. Valid LLM reply that already contains Rp stays untouched
+        let valid = WowokIntent::AskFinance {
+            reply: "Saldo kamu sekarang *Rp1.850.000* ya Bos.".to_string(),
+        };
+        let untouched = apply_anti_stalling_guardrail(valid, "Cek saldo", &wallets, &[], &categories, &[]);
+        match untouched {
+            WowokIntent::AskFinance { reply } => {
+                assert_eq!(reply, "Saldo kamu sekarang *Rp1.850.000* ya Bos.");
+            }
+            other => panic!("expected untouched AskFinance, got {:?}", other),
+        }
     }
 }
