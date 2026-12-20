@@ -12,7 +12,11 @@ WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY backend/ ./backend/
-RUN cargo build --release --package wowok-backend
+ENV CARGO_BUILD_JOBS=1
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --package wowok-backend && \
+    cp /build/target/release/wowok-backend /usr/local/bin/wowok-backend
 
 # ==================== Stage 3: Ultra-Lightweight Production Runtime ====================
 FROM node:22-bookworm-slim AS runtime
@@ -26,7 +30,7 @@ RUN cd /app/wa-bridge && npm ci --omit=dev
 COPY wa-bridge/index.mjs ./wa-bridge/index.mjs
 
 # Salin hasil build Rust + Frontend PWA
-COPY --from=backend-builder /build/target/release/wowok-backend /app/wowok-backend
+COPY --from=backend-builder /usr/local/bin/wowok-backend /app/wowok-backend
 COPY --from=frontend-builder /build/frontend/dist /app/frontend/dist
 
 # Entrypoint untuk menjalankan WA Bridge + Rust Core Server sekaligus
