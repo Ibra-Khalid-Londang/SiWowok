@@ -1,8 +1,22 @@
 {
   "name": "Wowok — Asisten Keuangan Pintar",
-  "short_name": "Wowok",
-  "description": "Aplikasi pencatat dompet & asisten keuangan pintar Wowok (Online & Offline)",
+  "short_name": "SiWowok",
+  "description": "Aplikasi pencatat dompet & asisten keuangan pintar SiWowok (Online & Offline)",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#06070B"
+  "background_color": "#090C13",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
 }
