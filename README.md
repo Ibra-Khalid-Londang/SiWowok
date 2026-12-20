@@ -1,76 +1,168 @@
-# Wowok ("Wok") — Asisten Dompet & Keuangan Pintar (Web, HP & WhatsApp)
-Dibangun dari nol mengikuti siklus **SDLC** dengan **Rust (`Axum` + `SQLite Mode WAL`)**, **React + TypeScript + Dexie.js (Offline-First PWA)**, **Tauri v2 Mobile**, **Gemini Multimodal Free Tier**, dan **Meta WhatsApp Business Cloud API Resmi**.
+<div align="center">
+
+# SiWowok
+
+**Asisten Dompet & Pencatat Keuangan Pintar Multi-Perangkat dengan Bot WhatsApp AI**
+
+[![Rust](https://img.shields.io/badge/Backend-Rust%20%2F%20Axum-000000?style=flat-square&logo=rust&logoColor=white)](backend/)
+[![React](https://img.shields.io/badge/Frontend-React%20%2B%20TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](frontend/)
+[![SQLite](https://img.shields.io/badge/Database-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white)](backend/migrations/)
+[![Tauri](https://img.shields.io/badge/Mobile-Tauri%20v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](frontend/src-tauri/)
+[![Gemini AI](https://img.shields.io/badge/AI-Gemini%20Multimodal-4285F4?style=flat-square&logo=google&logoColor=white)](backend/src/wowok_ai.rs)
+[![Docker](https://img.shields.io/badge/Deploy-Docker%20%2B%20Caddy-2496ED?style=flat-square&logo=docker&logoColor=white)](Dockerfile)
+
+Catat pemasukan, pengeluaran, dan transfer cukup dari **WhatsApp**, **Web/PWA**, **HP**, hingga **Smartwatch** — ringan, *offline-first*, dan aman untuk penggunaan pribadi maupun multi-pengguna.
+
+</div>
 
 ---
 
-## Fitur Utama yang Sudah Aktif
-1. **Login Nomor WhatsApp + OTP** (`/api/auth/request-otp` & `/api/auth/verify-otp`) — otomatis membuatkan akun, 3 dompet awal (*Tunai*, *Rekening BCA*, *ShopeePay / GoPay*), dan 9 kategori pintar.
-2. **Chatbot AI "Wowok" Bahasa Sehari-hari & Multi-Item** — langsung paham:
-   - `"50000 beli anting di shopee"` -> Rp50.000 (*Belanja Online*, *ShopeePay / GoPay*)
-   - `"2000 batagor"` -> Rp2.000 (*Makan & Jajan*, *Tunai*)
-   - `"31 ribu belanja kebutuhan makan"` -> Rp31.000
-   - `"tadi beli batagor 2000 terus es teh 5 ribu sama bensin 20rb"` -> merangkum 3 item sekaligus!
-   - `"gajian 5 juta masuk BCA"` & `"topup shopeepay 100 ribu dari BCA"` (Pemasukan & Pindah Saldo).
-3. **Wajib Konfirmasi & Antrean Draft Bertumpuk** — selalu menanyakan konfirmasi sebelum masuk pembukuan. Jika kamu lupa konfirmasi transaksi sebelumnya lalu mengirim pesan baru, Wowok mencatat draft baru sekaligus bertanya: *"Eh ngomong-ngomong, catatan yang sebelumnya tadi jadi dicatat juga gak?"* (`[Catat Semua Sekaligus]`, `[Catat yang Baru Aja]`, `[Batalin yang Lama]`).
-4. **Audit Keuangan + Guardrails Ketat** — tanya *"ke mana uangku habis, padahal kemarin masih ada 60 ribo"* dan Wowok membeberkan rincian nyata dari SQLite. Tanya luar topik seperti *"siapa nama asli jokowi"* dan Wowok menolak tegas dengan gaya cerewetnya!
-5. **Baca Foto Struk Zero-Retention** — foto struk diproses murni di RAM untuk dibaca oleh Gemini Vision (`store: false`) dan **langsung dihapus seketika** setelah terbaca (0 byte tersimpan di disk).
-6. **Aplikasi Web & HP Mode Offline-First** — saat tanpa internet, kamu tetap bisa membuka aplikasi, melihat saldo tiap dompet, mencari/memfilter riwayat, menambah/mengedit/menghapus transaksi manual, dan mengekspor laporan Excel/CSV/PDF. Begitu kembali online, antrean otomatis tersinkron ke server Rust (`/api/sync`).
+## Fitur Utama
+
+- **Pencatatan Bahasa Alami via WhatsApp & Chat AI**  
+  Tulis pesan singkat sehari-hari tanpa format kaku — sistem memahami singkatan nominal, multi-item dalam satu pesan, pemasukan, hingga transfer antar dompet.
+  - Contoh: `35rb makan siang`, `gaji 4,5 juta masuk BCA`, `topup e-wallet 100 ribu dari bank`.
+- **Wajib Konfirmasi & Antrean Draft**  
+  Tidak ada catatan yang langsung masuk buku tanpa persetujuan pengguna. Jika ada pesan baru saat draft sebelumnya belum dikonfirmasi, keduanya tetap aman dikelola.
+- **Scan Foto Struk *Zero-Retention***  
+  Foto struk dibaca langsung di RAM menggunakan Gemini multimodal lalu **seketika dihapus** tanpa disimpan ke disk server.
+- **Offline-First PWA & Sinkronisasi Otomatis**  
+  Saat tanpa koneksi internet, saldo, riwayat, pencarian, serta tambah/edit/hapus transaksi tetap berjalan penuh melalui **IndexedDB (Dexie.js)**. Begitu online, antrean otomatis tersinkron ke server Rust (`/api/sync`).
+- **UI Adaptif Multi-Perangkat + 3 Pilihan Tema**  
+  Mendukung Desktop (Bento Grid 12 kolom), Tablet, HP *full-screen* dengan Curved-Notch Floating Dock, serta mode ringkas **Smartwatch (`<= 280px`)**. Tersedia 3 tema (*Crystal Glass*, *Clean Minimal*, dan *Velvet Violet*) masing-masing dalam mode Terang & Gelap, lengkap dengan 22+ ikon bank dan e-wallet Indonesia.
+- **Profil Multi-Pengguna & Ekspor Laporan**  
+  Login berbasis OTP WhatsApp, foto profil pengguna, kategori *custom*, dompet utama default, filter & paginasi riwayat, serta ekspor laporan **CSV/Excel (UTF-8 BOM)** dan **PDF siap cetak**.
+- **Keamanan Berlapis**  
+  Autentikasi JWT, *prepared statements* SQLite mode WAL, *rate limiting*, header keamanan HTTP, validasi ukuran upload, serta isolasi kredensial melalui file `.env`.
 
 ---
 
-## 1. Cara Menjalankan di Laptop Lokal
-Cukup jalankan skrip satu klik ini di PowerShell:
-```powershell
-cd C:\Users\ibrak\.gemini\antigravity\scratch\wowok
-.\start-wowok.ps1
+## Arsitektur Sistem
+
+```mermaid
+flowchart LR
+    U1["Web / PWA / Tauri / Watch"] --> C["Caddy Reverse Proxy"]
+    U2["WhatsApp User"] <--> B["WA Bridge (Node.js / Baileys)"]
+    C --> R["SiWowok Core Server (Rust / Axum)"]
+    B <-->|Internal HTTP + Secret| R
+    R --> D[("SQLite (Mode WAL)")]
+    R <-->|Text & Vision RAM-only| G["Gemini API"]
 ```
-Lalu buka browser di: **http://127.0.0.1:8080**
 
-*(Saat mode lokal `DEV_EXPOSE_OTP=true`, kode OTP 6 digit akan otomatis muncul di layar login dan terminal agar mudah kamu coba).*
-
----
-
-## 2. Cara Mengaktifkan Baca Foto Struk Gratis (Gemini API Key)
-1. Buka **https://aistudio.google.com/apikey** (Gratis!).
-2. Klik **Create API Key**, lalu tempel ke file `.env`:
-   ```env
-   GEMINI_API_KEY=AIzaSy...
-   ```
-3. Restart `start-wowok.ps1`. Sekarang tombol kamera di Ruang Chat Wowok maupun kirim foto struk di WhatsApp langsung bisa membaca nominal belanja otomatis!
+- **Backend inti (`backend/`)** ditulis dalam **Rust** untuk performa tinggi, jejak memori sangat kecil, dan keamanan tipe.
+- **Antarmuka (`frontend/`)** dibangun dengan **React + TypeScript + Tailwind CSS v4**, dioptimalkan hingga hanya **`~119 kB` gzip** (`index.html` + CSS + JS) dan siap dibungkus ke APK Android melalui **Tauri v2**.
+- **Bridge WhatsApp (`wa-bridge/`)** menghubungkan bot WhatsApp via Baileys dengan dukungan QR/Pairing Code dan penanganan alamat **LID** WhatsApp modern.
 
 ---
 
-## 3. Cara Menyambungkan ke WhatsApp Business Cloud API Resmi (Meta)
-1. Buka **https://developers.facebook.com/** -> **Create App** -> Pilih **Other** -> **Business** -> Tambahkan produk **WhatsApp**.
-2. Di menu **WhatsApp > API Setup**, salin **Temporary/System Access Token** dan **Phone Number ID** ke file `.env`:
-   ```env
-   WA_VERIFY_TOKEN=wowok-webhook-verify
-   WA_ACCESS_TOKEN=EAAG...
-   WA_PHONE_NUMBER_ID=1234567890...
-   ```
-3. Untuk mencoba dari laptop lokal tanpa sewa server dulu, jalankan Cloudflare Tunnel gratis:
-   ```powershell
-   cloudflared tunnel --url http://127.0.0.1:8080
-   ```
-4. Tempel URL HTTPS yang muncul ditambah `/api/webhook/whatsapp` ke menu **WhatsApp > Configuration > Callback URL** di Meta Dashboard, dengan Verify Token `wowok-webhook-verify`, lalu centang event `messages`.
+## Tech Stack
+
+| Lapisan | Teknologi | Peran |
+| --- | --- | --- |
+| Core Backend | Rust, Axum, Tokio, SQLx | API ledger, auth OTP/JWT, sinkronisasi offline, parser & orkestrasi AI |
+| Database | SQLite (Mode WAL) | Penyimpanan ringan, cepat, dan aman untuk transaksi konkuren |
+| AI Engine | Gemini API (Text & Vision) | Ekstraksi transaksi natural, audit keuangan, & pembacaan struk |
+| Frontend & PWA | React, TypeScript, Vite, Tailwind CSS v4, Dexie.js | UI responsif lintas perangkat, cache & outbox *offline-first* |
+| Mobile Native | Tauri v2 | Wrapper aplikasi Android/iOS ringan berbasis webview + Rust |
+| WhatsApp Bridge | Node.js, Baileys | Koneksi sesi WhatsApp Web & pengiriman OTP / balasan bot |
+| Infrastruktur | Docker, Docker Compose, Caddy | Kontainerisasi, *gzip/zstd*, dan HTTPS otomatis |
 
 ---
 
-## 4. Cara Build Aplikasi HP (Android APK) dengan Tauri v2
-1. Pastikan Android Studio SDK & NDK terpasang, lalu jalankan sekali:
-   ```powershell
-   cd frontend
-   npx @tauri-apps/cli@latest android init
-   ```
-2. Build APK ringan:
-   ```powershell
-   npx @tauri-apps/cli@latest android build
-   ```
-   *(Jangan lupa arahkan `VITE_API_BASE_URL=https://domain-server-wowok-kamu.com` saat membuild APK untuk HP agar aplikasi HP terhubung ke server online kamu).*
+## Struktur Proyek
+
+```text
+SiWowok/
+├── backend/                # Server Rust (Axum, auth, ledger, sync, AI, SQLite)
+│   ├── migrations/         # Skema & migrasi SQLite
+│   └── src/
+├── frontend/               # Aplikasi React + TypeScript + Tailwind v4 + PWA
+│   ├── public/             # manifest.webmanifest & Service Worker (sw.js)
+│   ├── src/                # Komponen UI, IndexedDB, tema, ekspor CSV/PDF
+│   └── src-tauri/          # Konfigurasi aplikasi native Tauri v2
+├── wa-bridge/              # Bridge WhatsApp (Baileys, QR/Pairing, cache LID)
+├── Dockerfile              # Build multi-stage (Frontend + Rust + WA Bridge)
+├── docker-compose.yml      # Orkestrasi container & persistent volume /data
+├── docker-entrypoint.sh    # Entrypoint startup Rust + WA Bridge
+├── .env.example            # Template konfigurasi environment
+└── DEPLOY.md               # Panduan lengkap deployment VPS Linux
+```
 
 ---
 
-## 5. Rekomendasi Hosting Gratis / Super Murah untuk Server Rust + SQLite
-Karena server Wowok ditulis dengan **Rust + SQLite**, pemakaian RAM-nya hanya **~20 MB**! Kamu bisa menaruhnya di:
-- **Fly.io** (punya Persistent Volume 1GB untuk file `wowok.db` SQLite, sangat murah/hemat).
-- **VPS Linux Murah (IDCloudHost / Biznet Gio / Hetzner / DigitalOcean)** paket terkecil (RAM 512MB–1GB sudah sanggup melayani ribuan pengguna!). Jangan lupa set `DEV_EXPOSE_OTP=false` dan ganti `JWT_SECRET` saat sudah online untuk publik.
+## Menjalankan di Lokal
+
+### Prasyarat
+- **Rust** (`cargo` + `rustc` stabil)
+- **Node.js** (v20+ LTS) & `npm`
+- **Gemini API Key** dari [Google AI Studio](https://aistudio.google.com/apikey) *(opsional, dibutuhkan untuk fitur AI & scan struk)*
+
+### Langkah Cepat
+```bash
+git clone https://github.com/Ibra-Khalid-Londang/SiWowok.git
+cd SiWowok
+cp .env.example .env
+```
+
+Lengkapi variabel yang diperlukan di `.env`, lalu jalankan masing-masing layanan:
+
+```bash
+# 1. Jalankan backend Rust (port 8080)
+cargo run --manifest-path backend/Cargo.toml
+
+# 2. Jalankan frontend dev server (terminal baru)
+cd frontend && npm install && npm run dev
+
+# 3. (Opsional) Jalankan WhatsApp Bridge (terminal baru)
+cd wa-bridge && npm install && node index.mjs
+```
+
+> Untuk pengguna Windows, tersedia skrip helper [`start-wowok.ps1`](start-wowok.ps1).
+
+---
+
+## Deployment Produksi (Docker + Caddy)
+
+Proyek ini siap dijalankan di VPS Linux hemat daya (RAM 512 MB – 1 GB sudah memadai berkat Rust + SQLite).
+
+```bash
+cp .env.example .env
+# Set DEV_EXPOSE_OTP=false, JWT_SECRET acak yang kuat, dan GEMINI_API_KEY
+docker compose up -d --build
+```
+
+Panduan langkah demi langkah (swap, volume `/data`, pairing WA melalui SSH tunnel, dan konfigurasi reverse proxy Caddy HTTPS) tersedia di [**`DEPLOY.md`**](DEPLOY.md).
+
+---
+
+## Build Aplikasi Android (Tauri v2)
+
+Pastikan Android Studio SDK & NDK sudah terpasang, lalu jalankan dari folder `frontend/`:
+
+```bash
+cd frontend
+npx @tauri-apps/cli@latest android init
+VITE_API_BASE_URL=https://domain-kamu.com npx @tauri-apps/cli@latest android build
+```
+
+---
+
+## Variabel Environment Utama
+
+Salin dari [`.env.example`](.env.example). Jangan pernah commit file `.env` atau sesi `wa-bridge/auth_session/` ke repository publik.
+
+| Variabel | Fungsi |
+| --- | --- |
+| `HOST` / `PORT` | Alamat & port server Rust (default `127.0.0.1:8080`) |
+| `DATABASE_URL` | Lokasi database SQLite (`sqlite://wowok.db?mode=rwc`) |
+| `JWT_SECRET` | Kunci penandatanganan token sesi JWT (wajib diganti di produksi) |
+| `DEV_EXPOSE_OTP` | Set `false` saat produksi; `true` hanya untuk pengembangan lokal |
+| `GEMINI_API_KEY` | Kunci API Gemini untuk pemrosesan bahasa alami & pembacaan struk |
+| `WA_BRIDGE_SECRET` | Token autentikasi internal antara server Rust dan `wa-bridge` |
+
+---
+
+## Lisensi & Kontribusi
+
+Dikembangkan secara mandiri oleh **Ibra Khalid Londang** sebagai proyek aplikasi keuangan pribadi *full-stack* berbasis **Rust + React + AI**.  
+*Issue* dan saran pengembangan sangat terbuka melalui tab **Issues** di repository ini.
