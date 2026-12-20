@@ -196,11 +196,14 @@ jobs:
           kotlin_src = textwrap.dedent(f"""\
               package {pkg_name}
 
+              import android.content.Intent
+              import android.net.Uri
               import android.os.Bundle
               import android.os.Handler
               import android.os.Looper
               import android.view.View
               import android.view.ViewGroup
+              import android.webkit.JavascriptInterface
               import android.webkit.WebView
               import androidx.activity.enableEdgeToEdge
               import androidx.core.view.ViewCompat
@@ -209,6 +212,23 @@ jobs:
               class MainActivity : TauriActivity() {{
                   private var topInsetDp: Int = 0
                   private var bottomInsetDp: Int = 0
+                  private var bridgeAttached: Boolean = false
+
+                  inner class NativeBridge {{
+                      @JavascriptInterface
+                      fun openExternalUrl(url: String) {{
+                          val clean = url.trim()
+                          if (!clean.startsWith("https://") && !clean.startsWith("http://")) return
+                          runOnUiThread {{
+                              try {{
+                                  val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))
+                                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                  startActivity(intent)
+                              }} catch (_: Exception) {{
+                              }}
+                          }}
+                      }}
+                  }}
 
                   private fun findWebView(view: View?): WebView? {{
                       if (view is WebView) return view
@@ -224,6 +244,10 @@ jobs:
                   private fun pushSafeAreaInsets() {{
                       val root: View? = findViewById(android.R.id.content)
                       val wv = findWebView(root) ?: return
+                      if (!bridgeAttached) {{
+                          bridgeAttached = true
+                          wv.addJavascriptInterface(NativeBridge(), "SiWowokNative")
+                      }}
                       val js = "document.documentElement.style.setProperty('--android-safe-top','" + topInsetDp + "px');" +
                           "document.documentElement.style.setProperty('--android-safe-bottom','" + bottomInsetDp + "px');"
                       wv.post {{

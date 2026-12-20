@@ -193,6 +193,19 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+function openExternalUrl(url: string) {
+  const native = (
+    window as unknown as {
+      SiWowokNative?: { openExternalUrl?: (target: string) => void };
+    }
+  ).SiWowokNative;
+  if (native?.openExternalUrl) {
+    native.openExternalUrl(url);
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 function parseIsoDate(iso: string): Date {
   if (!iso) return new Date(NaN);
   const hasTz = /[zZ]|[+-]\d{2}:?\d{2}$/.test(iso);
@@ -406,6 +419,15 @@ export default function App() {
   const [filterWallet, setFilterWallet] = useState("ALL");
   const [filterType, setFilterType] = useState("ALL");
 
+  // Modal Konfirmasi Hapus Kustom (Pengganti window.confirm bawaan Android)
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void> | void;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+
   // Notifikasi Toast Ringan
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -584,7 +606,7 @@ export default function App() {
 
   // Tutup modal / bottom sheet dengan tombol Escape
   useEffect(() => {
-    if (!txModalOpen && !walletModalOpen && !categoryModalOpen && !profileModalOpen && !activeWalletSheet) return;
+    if (!txModalOpen && !walletModalOpen && !categoryModalOpen && !profileModalOpen && !activeWalletSheet && !confirmDialog) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setTxModalOpen(false);
@@ -592,11 +614,12 @@ export default function App() {
         setCategoryModalOpen(false);
         setProfileModalOpen(false);
         setActiveWalletSheet(null);
+        if (!confirmBusy) setConfirmDialog(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [txModalOpen, walletModalOpen, categoryModalOpen, profileModalOpen, activeWalletSheet]);
+  }, [txModalOpen, walletModalOpen, categoryModalOpen, profileModalOpen, activeWalletSheet, confirmDialog, confirmBusy]);
 
   // Handler Login WA OTP
   const handleRequestOtp = async (e?: React.FormEvent) => {
@@ -826,12 +849,17 @@ export default function App() {
     showToast(editingTx ? "Transaksi diperbarui" : "Transaksi tersimpan");
   };
 
-  const handleDeleteTx = async (txId: string) => {
-    const confirmed = window.confirm("Hapus catatan transaksi ini? Saldo dompet akan dikembalikan otomatis.");
-    if (!confirmed) return;
-    await deleteTransactionOfflineFirst(txId);
-    await reloadLocalData();
-    showToast("Transaksi dihapus");
+  const handleDeleteTx = (txId: string) => {
+    setConfirmDialog({
+      title: "Hapus Transaksi?",
+      message: "Catatan transaksi ini akan dihapus dan saldo dompet dikembalikan otomatis.",
+      confirmLabel: "Hapus",
+      onConfirm: async () => {
+        await deleteTransactionOfflineFirst(txId);
+        await reloadLocalData();
+        showToast("Transaksi dihapus");
+      },
+    });
   };
 
   // Handler Dompet (Create / Edit + Sesuaikan Saldo / Delete)
@@ -911,20 +939,23 @@ export default function App() {
     }
   };
 
-  const handleDeleteWallet = async (w: Wallet) => {
+  const handleDeleteWallet = (w: Wallet) => {
     if (!isOnline || wallets.length <= 1) return;
-    const confirmed = window.confirm(
-      `Hapus dompet "${w.name}"? Riwayat transaksi lama tetap tersimpan.`
-    );
-    if (!confirmed) return;
-    try {
-      await deleteWallet(w.id);
-      await reloadLocalData();
-      setUser(getSavedUser());
-      showToast(`Dompet "${w.name}" dihapus`);
-    } catch (err) {
-      window.alert(err instanceof Error ? err.message : "Gagal menghapus dompet");
-    }
+    setConfirmDialog({
+      title: `Hapus "${w.name}"?`,
+      message: "Dompet ini akan disembunyikan dari daftar. Riwayat transaksi lama tetap tersimpan aman.",
+      confirmLabel: "Hapus Dompet",
+      onConfirm: async () => {
+        try {
+          await deleteWallet(w.id);
+          await reloadLocalData();
+          setUser(getSavedUser());
+          showToast(`Dompet "${w.name}" dihapus`);
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : "Gagal menghapus dompet");
+        }
+      },
+    });
   };
 
   const handleSetDefaultWallet = async (wid: string) => {
@@ -955,17 +986,22 @@ export default function App() {
     }
   };
 
-  const handleDeleteCategory = async (cat: Category) => {
+  const handleDeleteCategory = (cat: Category) => {
     if (!isOnline) return;
-    const confirmed = window.confirm(`Hapus kategori "${cat.name}"?`);
-    if (!confirmed) return;
-    try {
-      await deleteCategory(cat.id);
-      await reloadLocalData();
-      showToast(`Kategori "${cat.name}" dihapus`);
-    } catch (err) {
-      setCategoryError(err instanceof Error ? err.message : "Gagal menghapus kategori");
-    }
+    setConfirmDialog({
+      title: `Hapus kategori "${cat.name}"?`,
+      message: "Kategori ini akan dihapus dari pilihan transaksi baru.",
+      confirmLabel: "Hapus",
+      onConfirm: async () => {
+        try {
+          await deleteCategory(cat.id);
+          await reloadLocalData();
+          showToast(`Kategori "${cat.name}" dihapus`);
+        } catch (err) {
+          setCategoryError(err instanceof Error ? err.message : "Gagal menghapus kategori");
+        }
+      },
+    });
   };
 
   // Handler Profil & Edit Foto Avatar
@@ -1473,14 +1509,15 @@ export default function App() {
               </div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              <a
-                href={availableUpdate.apk_url || availableUpdate.release_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="glass-press glass-btn-primary px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap"
+              <button
+                type="button"
+                onClick={() =>
+                  openExternalUrl(availableUpdate.apk_url || availableUpdate.release_url)
+                }
+                className="glass-press glass-btn-primary px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer"
               >
                 Unduh APK
-              </a>
+              </button>
               <button
                 type="button"
                 onClick={() => setUpdateDismissed(true)}
@@ -3308,6 +3345,24 @@ export default function App() {
                   </span>
                   <ChevronRight className="w-4 h-4 opacity-50" />
                 </button>
+                {availableUpdate && (
+                  <div className="p-3 rounded-2xl glass-inset border border-blue-500/30 space-y-2">
+                    <div className="text-xs font-bold text-[#0B0E14] dark:text-white">
+                      Versi baru v{availableUpdate.latest_version} tersedia
+                    </div>
+                    <button
+                      type="button"
+                      onPointerDown={triggerGlassRipple}
+                      onClick={() =>
+                        openExternalUrl(availableUpdate.apk_url || availableUpdate.release_url)
+                      }
+                      className="glass-press glass-btn-primary w-full min-h-[40px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Unduh & Pasang v{availableUpdate.latest_version}
+                    </button>
+                  </div>
+                )}
                 <button
                   type="button"
                   onPointerDown={triggerGlassRipple}
@@ -3322,6 +3377,70 @@ export default function App() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL KONFIRMASI HAPUS LIQUID GLASS ==================== */}
+      {confirmDialog && (
+        <div
+          onClick={() => {
+            if (!confirmBusy) setConfirmDialog(null);
+          }}
+          style={{
+            paddingTop: "calc(var(--safe-top) + 16px)",
+            paddingBottom: "calc(var(--safe-bottom) + 16px)",
+          }}
+          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-50 flex items-center justify-center px-5"
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+            className="modal-enter glass-modal rounded-[26px] w-full max-w-[340px] p-5 text-center space-y-4"
+          >
+            <div className="w-12 h-12 mx-auto rounded-2xl bg-rose-500/12 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+              <Trash2 className="w-5 h-5" />
+            </div>
+
+            <div className="space-y-1.5">
+              <h3 className="text-base font-bold text-[#0B0E14] dark:text-white leading-snug">
+                {confirmDialog.title}
+              </h3>
+              <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                {confirmDialog.message}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onPointerDown={triggerGlassRipple}
+                onClick={() => setConfirmDialog(null)}
+                className="glass-press glass-btn min-h-[44px] rounded-2xl text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={confirmBusy}
+                onPointerDown={triggerGlassRipple}
+                onClick={async () => {
+                  const action = confirmDialog.onConfirm;
+                  setConfirmBusy(true);
+                  try {
+                    await action();
+                    setConfirmDialog(null);
+                  } finally {
+                    setConfirmBusy(false);
+                  }
+                }}
+                className="glass-press min-h-[44px] rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-lg shadow-rose-600/25 cursor-pointer disabled:opacity-50"
+              >
+                {confirmBusy ? "Menghapus..." : confirmDialog.confirmLabel}
+              </button>
+            </div>
           </div>
         </div>
       )}
