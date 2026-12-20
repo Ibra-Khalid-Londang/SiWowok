@@ -16,7 +16,16 @@
 
 Catat pemasukan, pengeluaran, dan transfer cukup dari **WhatsApp**, **Web/PWA**, **HP**, hingga **Smartwatch** — ringan, *offline-first*, dan aman untuk penggunaan pribadi maupun multi-pengguna.
 
+[**Buka Web App (Live Demo)**](http://48.193.41.5) · [**Download Android APK**](https://github.com/Ibra-Khalid-Londang/SiWowok/releases/latest)
+
 </div>
+
+---
+
+## Coba Langsung
+
+- **Web App (tanpa install):** Buka **[http://48.193.41.5](http://48.193.41.5)** langsung dari browser Desktop atau HP — login dengan nomor WhatsApp + OTP, atau install sebagai PWA.
+- **Android APK:** Unduh build ARM64 bertanda tangan terbaru melalui **[GitHub Releases](https://github.com/Ibra-Khalid-Londang/SiWowok/releases/latest)**.
 
 ---
 
