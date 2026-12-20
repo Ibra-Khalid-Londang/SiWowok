@@ -832,3 +832,25 @@ async fn cors_preflight_allows_tauri_origin_and_authorization_header() {
         acah
     );
 }
+
+#[tokio::test]
+async fn affirmative_without_pending_draft_does_not_return_confirm_error() {
+    let app = setup_test_app().await;
+    let (token, _) = register_and_login(&app, "081200000022", "Uji AI").await;
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/chat/message",
+        Some(&token),
+        Some(json!({ "message": "Ya" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "chat failed: {}", body);
+    let reply = body["result"]["reply"].as_str().unwrap_or("");
+    assert!(
+        !reply.contains("Belum ada catatan yang lagi nunggu dikonfirmasi"),
+        "should not hijack conversational Ya when no pending draft exists, got: {}",
+        reply
+    );
+}
