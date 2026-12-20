@@ -10,7 +10,7 @@ RUN npm run build
 FROM rust:slim-bookworm AS backend-builder
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY backend/ ./backend/
 RUN cargo build --release --package wowok-backend
 

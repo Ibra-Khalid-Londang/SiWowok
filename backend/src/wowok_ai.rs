@@ -1170,3 +1170,244 @@ pub fn answer_finance_audit_locally(
         wallet_lines.join("\n")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_wallets() -> Vec<Wallet> {
+        let now = "2026-12-01T00:00:00Z".to_string();
+        vec![
+            Wallet {
+                id: "w-cash".into(),
+                user_id: "u1".into(),
+                name: "Tunai".into(),
+                wallet_type: "CASH".into(),
+                balance: 100_000,
+                icon: "tunai".into(),
+                color: "#10b981".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                deleted_at: None,
+            },
+            Wallet {
+                id: "w-bca".into(),
+                user_id: "u1".into(),
+                name: "Rekening BCA".into(),
+                wallet_type: "BANK".into(),
+                balance: 1_500_000,
+                icon: "bca".into(),
+                color: "#0066ae".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                deleted_at: None,
+            },
+            Wallet {
+                id: "w-ewallet".into(),
+                user_id: "u1".into(),
+                name: "ShopeePay".into(),
+                wallet_type: "EWALLET".into(),
+                balance: 250_000,
+                icon: "shopeepay".into(),
+                color: "#ee4d2d".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                deleted_at: None,
+            },
+        ]
+    }
+
+    fn sample_categories() -> Vec<Category> {
+        let now = "2026-12-01T00:00:00Z".to_string();
+        vec![
+            Category {
+                id: "c-food".into(),
+                user_id: "u1".into(),
+                name: "Makan & Jajan".into(),
+                kind: "EXPENSE".into(),
+                icon: "utensils".into(),
+                color: "#ef4444".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                deleted_at: None,
+            },
+            Category {
+                id: "c-shop".into(),
+                user_id: "u1".into(),
+                name: "Belanja Online".into(),
+                kind: "EXPENSE".into(),
+                icon: "bag".into(),
+                color: "#f97316".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                deleted_at: None,
+            },
+            Category {
+                id: "c-salary".into(),
+                user_id: "u1".into(),
+                name: "Gaji".into(),
+                kind: "INCOME".into(),
+                icon: "wallet".into(),
+                color: "#10b981".into(),
+                created_at: now.clone(),
+                updated_at: now,
+                deleted_at: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn formats_rupiah_positive_zero_and_negative() {
+        assert_eq!(format_rupiah(0), "Rp0");
+        assert_eq!(format_rupiah(25_000), "Rp25.000");
+        assert_eq!(format_rupiah(1_234_567), "Rp1.234.567");
+        assert_eq!(format_rupiah(-42_500), "-Rp42.500");
+    }
+
+    #[test]
+    fn detects_confirmation_and_cancel_commands() {
+        assert_eq!(detect_confirm_command("ya"), Some(ConfirmMode::ConfirmLatest));
+        assert_eq!(detect_confirm_command("Oke!"), Some(ConfirmMode::ConfirmLatest));
+        assert_eq!(detect_confirm_command("catat semua"), Some(ConfirmMode::ConfirmAll));
+        assert_eq!(detect_confirm_command("batal"), Some(ConfirmMode::CancelLatest));
+        assert_eq!(detect_confirm_command("batalin yang lama"), Some(ConfirmMode::CancelOlder));
+        assert_eq!(detect_confirm_command("batal semua"), Some(ConfirmMode::CancelAll));
+        assert_eq!(detect_confirm_command("beli makan 25rb"), None);
+    }
+
+    #[test]
+    fn extracts_indonesian_amount_slang() {
+        assert_eq!(extract_indonesian_amount("25000 makan siang").unwrap().0, 25_000);
+        assert_eq!(extract_indonesian_amount("31 ribu belanja").unwrap().0, 31_000);
+        assert_eq!(extract_indonesian_amount("15rb parkir").unwrap().0, 15_000);
+        assert_eq!(extract_indonesian_amount("gajian 5 juta").unwrap().0, 5_000_000);
+        assert_eq!(extract_indonesian_amount("1.5jt bonus").unwrap().0, 1_500_000);
+        assert_eq!(extract_indonesian_amount("halo apa kabar"), None);
+    }
+
+    #[test]
+    fn matches_wallets_and_falls_back_to_default() {
+        let wallets = sample_wallets();
+        assert_eq!(match_wallet("transfer ke BCA", &wallets, Some("w-cash")).id, "w-bca");
+        assert_eq!(match_wallet("bayar pakai spay", &wallets, Some("w-cash")).id, "w-ewallet");
+        assert_eq!(match_wallet("bayar cash", &wallets, Some("w-bca")).id, "w-cash");
+        assert_eq!(match_wallet("makan siang", &wallets, Some("w-bca")).id, "w-bca");
+    }
+
+    #[test]
+    fn matches_categories_by_kind_and_keywords() {
+        let categories = sample_categories();
+        assert_eq!(
+            match_category("beli nasi goreng", "EXPENSE", &categories).unwrap().id,
+            "c-food"
+        );
+        assert_eq!(
+            match_category("checkout barang online", "EXPENSE", &categories).unwrap().id,
+            "c-shop"
+        );
+        assert_eq!(
+            match_category("terima gaji bulanan", "INCOME", &categories).unwrap().id,
+            "c-salary"
+        );
+    }
+
+    #[test]
+    fn fallback_parses_single_expense_income_and_multi_item() {
+        let wallets = sample_wallets();
+        let categories = sample_categories();
+
+        let exp = smart_local_fallback(
+            "35rb makan siang",
+            "Pengguna",
+            &wallets,
+            &categories,
+            &[],
+            None,
+            Some("w-cash"),
+        );
+        match exp {
+            WowokIntent::RecordTransactions { items, .. } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].tx_type, "EXPENSE");
+                assert_eq!(items[0].amount, 35_000);
+            }
+            other => panic!("expected RecordTransactions, got {:?}", other),
+        }
+
+        let inc = smart_local_fallback(
+            "gajian 4 juta masuk BCA",
+            "Pengguna",
+            &wallets,
+            &categories,
+            &[],
+            None,
+            Some("w-cash"),
+        );
+        match inc {
+            WowokIntent::RecordTransactions { items, .. } => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].tx_type, "INCOME");
+                assert_eq!(items[0].amount, 4_000_000);
+                assert_eq!(items[0].wallet_id, "w-bca");
+            }
+            other => panic!("expected INCOME RecordTransactions, got {:?}", other),
+        }
+
+        let multi = smart_local_fallback(
+            "beli kopi 18rb sama parkir 5 ribu terus roti 12rb",
+            "Pengguna",
+            &wallets,
+            &categories,
+            &[],
+            None,
+            Some("w-cash"),
+        );
+        match multi {
+            WowokIntent::RecordTransactions { items, .. } => {
+                assert!(items.len() >= 2, "should split multiple items: {:?}", items);
+                let total: i64 = items.iter().map(|i| i.amount).sum();
+                assert_eq!(total, 35_000);
+            }
+            other => panic!("expected multi RecordTransactions, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn fallback_handles_greeting_and_audit_summary() {
+        let wallets = sample_wallets();
+        let categories = sample_categories();
+        let txs = vec![Transaction {
+            id: "t1".into(),
+            user_id: "u1".into(),
+            wallet_id: "w-cash".into(),
+            target_wallet_id: None,
+            category_id: Some("c-food".into()),
+            tx_type: "EXPENSE".into(),
+            amount: 40_000,
+            description: "Makan Malam".into(),
+            source: "APP".into(),
+            tx_date: "2026-12-10T18:00:00Z".into(),
+            created_at: "2026-12-10T18:00:00Z".into(),
+            updated_at: "2026-12-10T18:00:00Z".into(),
+            deleted_at: None,
+        }];
+
+        let greet = smart_local_fallback(
+            "halo",
+            "Pengguna",
+            &wallets,
+            &categories,
+            &txs,
+            None,
+            Some("w-cash"),
+        );
+        assert!(matches!(greet, WowokIntent::Greeting { .. }));
+
+        let audit = answer_finance_audit_locally("cek saldo sekarang", &wallets, &txs, &categories);
+        assert!(audit.contains("Rp1.850.000"));
+        let spend_audit =
+            answer_finance_audit_locally("ke mana uangku habis?", &wallets, &txs, &categories);
+        assert!(spend_audit.contains("Makan Malam"));
+        assert!(spend_audit.contains("Rp40.000"));
+    }
+}
