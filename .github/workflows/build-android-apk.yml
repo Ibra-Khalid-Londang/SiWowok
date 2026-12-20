@@ -65,13 +65,40 @@ jobs:
         working-directory: frontend
         run: npm ci
 
-      - name: Generate Tauri app icons
+      - name: Generate Tauri app icons (desktop & base set)
         working-directory: frontend
         run: npm run tauri -- icon src-tauri/app-icon.png
 
       - name: Initialize Tauri Android project
         working-directory: frontend
         run: npm run tauri -- android init --ci
+
+      - name: Generate Android launcher & adaptive icons (after init)
+        working-directory: frontend
+        run: npm run tauri -- icon src-tauri/app-icon.png
+
+      - name: Patch Android adaptive icon background & verify mipmaps
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          res_dir = Path("frontend/src-tauri/gen/android/app/src/main/res")
+          patched = []
+          for xml in res_dir.rglob("*.xml"):
+              text = xml.read_text(encoding="utf-8")
+              if "ic_launcher_background" in text:
+                  new_text = re.sub(
+                      r'(<color\s+name="ic_launcher_background"[^>]*>)[^<]+(</color>)',
+                      r'\g<1>#090C13\g<2>',
+                      text,
+                  )
+                  if new_text != text:
+                      xml.write_text(new_text, encoding="utf-8")
+                      patched.append(str(xml))
+          print("Patched ic_launcher_background XML:", patched)
+          PY
+          ls -lh frontend/src-tauri/gen/android/app/src/main/res/mipmap-xxxhdpi/
 
       - name: Enable cleartext HTTP traffic in AndroidManifest.xml (for IP server)
         shell: bash
