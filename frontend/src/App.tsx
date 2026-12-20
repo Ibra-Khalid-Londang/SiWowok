@@ -1059,169 +1059,171 @@ export default function App() {
       <div className="min-h-dvh relative flex items-center justify-center p-5">
         <div className="glass-ambient-bg" aria-hidden="true" />
         <div className="glass-grain-layer" aria-hidden="true" />
-        <div
-          onPointerMove={updateGlassGlare}
-          className="glass-card glass-glare relative z-10 w-full max-w-md rounded-3xl p-7 sm:p-9"
-        >
-          <div className="flex items-center justify-between mb-7">
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl glass-btn-primary flex items-center justify-center font-extrabold text-xl tracking-tight">
-                W
-              </div>
-              <div>
-                <h1 className="text-xl font-extrabold tracking-tight text-[#0B0E14] dark:text-[#F4F6FA]">
-                  Wowok
-                </h1>
-                <p className="text-xs text-slate-600 dark:text-slate-300/80">
-                  Dompet & Bendahara Pribadi di Web, HP & WA
-                </p>
-              </div>
-            </div>
-            <button
-              onPointerDown={triggerGlassRipple}
-              onClick={() => setDarkMode((d) => !d)}
-              title={darkMode ? "Mode Terang" : "Mode Gelap"}
-              className="glass-press glass-btn p-2.5 rounded-xl text-slate-700 dark:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
-            >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-          </div>
 
-          {otpStep === "PHONE" ? (
-            <form onSubmit={handleRequestOtp} className="space-y-5">
-              <div>
-                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">
-                  Nomor WhatsApp
-                </label>
-                <div className="relative">
-                  <Smartphone className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+        <div className="fixed top-[calc(env(safe-area-inset-top)+16px)] right-4 z-20">
+          <button
+            type="button"
+            onPointerDown={triggerGlassRipple}
+            onClick={() => setDarkMode((d) => !d)}
+            title={darkMode ? "Mode Terang" : "Mode Gelap"}
+            aria-label={darkMode ? "Mode Terang" : "Mode Gelap"}
+            className="glass-press glass-btn p-2.5 rounded-2xl text-slate-700 dark:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
+          >
+            {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+          </button>
+        </div>
+
+        <div className="relative z-10 w-full max-w-[380px]">
+          <div
+            onPointerMove={updateGlassGlare}
+            className="glass-card glass-glare rounded-[28px] p-7 sm:p-8"
+          >
+            <div className="text-center mb-7">
+              <img
+                src="/icon-192.png"
+                alt="SiWowok"
+                className="w-[74px] h-[74px] rounded-[22px] object-cover shadow-2xl ring-1 ring-white/25 mx-auto"
+              />
+              <h1 className="mt-4 text-[26px] font-bold tracking-[-0.03em] text-[#0B0E14] dark:text-white leading-tight">
+                SiWowok
+              </h1>
+              <p className="mt-1 text-[13px] text-slate-600 dark:text-slate-300/80">
+                Dompet cerdas, terhubung WhatsApp.
+              </p>
+            </div>
+
+            {otpStep === "PHONE" ? (
+              <form onSubmit={handleRequestOtp} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    Nomor WhatsApp
+                  </label>
+                  <div className="relative">
+                    <Smartphone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="tel"
+                      required
+                      placeholder="0812 3456 7890"
+                      value={phoneInput}
+                      onChange={(e) => setPhoneInput(e.target.value)}
+                      className="w-full pl-10 pr-4 py-3.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-[15px] sm:text-sm tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
                   <input
-                    type="tel"
-                    required
-                    placeholder="Contoh: 081234567890"
-                    value={phoneInput}
-                    onChange={(e) => setPhoneInput(e.target.value)}
-                    className="w-full pl-10 pr-4 py-3 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                    type="text"
+                    placeholder="Nama panggilan (opsional)"
+                    aria-label="Nama panggilan opsional"
+                    value={nameInput}
+                    onChange={(e) => setNameInput(e.target.value)}
+                    className="w-full px-4 py-3 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-[15px] sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                   />
                 </div>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">
-                  Nomor ini otomatis menghubungkan aplikasi dengan chat WhatsApp Wowok.
-                </p>
-              </div>
 
-              <div>
-                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">
-                  Nama Panggilan (Opsional)
-                </label>
-                <input
-                  type="text"
-                  placeholder="Misal: Bos Ibra"
-                  value={nameInput}
-                  onChange={(e) => setNameInput(e.target.value)}
-                  className="w-full px-4 py-3 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-                />
-              </div>
-
-              {authError && (
-                <div className="p-3 rounded-2xl glass-inset text-sm font-medium text-rose-700 dark:text-rose-400">
-                  {authError}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={authLoading}
-                className="w-full py-3 px-4 rounded-2xl text-white font-semibold glass-press glass-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
-              >
-                {authLoading ? "Mengirim Kode OTP..." : "Kirim Kode OTP WhatsApp"}
-              </button>
-            </form>
-          ) : (
-            <form onSubmit={handleVerifyOtp} className="space-y-5">
-              <div className="p-4 rounded-2xl glass-inset text-sm text-slate-700 dark:text-slate-300">
-                {otpWaDelivered === false ? (
-                  <div className="text-amber-800 dark:text-amber-300 font-medium">
-                    ⚠️ Bot WA sedang gagal mengirim OTP ke nomor{" "}
-                    <strong>+{phoneInput}</strong> — pastikan nomor WA benar atau coba
-                    kirim ulang.
-                  </div>
-                ) : (
-                  <>
-                    Kode OTP 6 digit telah dikirim untuk nomor{" "}
-                    <strong className="text-[#0B0E14] dark:text-[#F4F6FA]">
-                      +{phoneInput}
-                    </strong>
-                    .
-                    {otpStatusMsg && (
-                      <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                        {otpStatusMsg}
-                      </div>
-                    )}
-                  </>
-                )}
-                {devOtpHint && (
-                  <div className="mt-2.5 pt-2.5 border-t glass-divider text-[#111318] dark:text-blue-300 font-medium">
-                    🔧 Mode Lokal Dev — Kode OTP:{" "}
-                    <span className="font-mono font-bold tabular-nums tracking-wider">
-                      {devOtpHint}
-                    </span>
+                {authError && (
+                  <div className="p-3 rounded-2xl glass-inset text-xs font-medium text-rose-700 dark:text-rose-400">
+                    {authError}
                   </div>
                 )}
-              </div>
 
-              <div>
-                <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-2">
-                  Masukkan 6 Digit OTP
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  required
-                  value={otpInput}
-                  onChange={(e) => setOtpInput(e.target.value)}
-                  className="w-full px-4 py-3 text-center tracking-widest font-mono text-xl tabular-nums rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-                />
-              </div>
-
-              {authError && (
-                <div className="p-3 rounded-2xl glass-inset text-sm font-medium text-rose-700 dark:text-rose-400">
-                  {authError}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={authLoading}
-                className="w-full py-3 px-4 rounded-2xl text-white font-semibold glass-press glass-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
-              >
-                {authLoading ? "Memverifikasi..." : "Masuk ke Dompet Wowok"}
-              </button>
-
-              <div className="grid grid-cols-2 gap-2.5">
                 <button
-                  type="button"
+                  type="submit"
                   disabled={authLoading}
-                  onClick={() => handleRequestOtp()}
-                  className="w-full py-2.5 rounded-2xl glass-press glass-btn text-sm font-medium text-blue-600 dark:text-blue-400 cursor-pointer disabled:opacity-50"
+                  className="w-full mt-1 py-3.5 px-4 rounded-2xl text-white text-[15px] font-semibold glass-press glass-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
                 >
-                  Kirim Ulang OTP
+                  {authLoading ? "Mengirim OTP..." : "Lanjutkan"}
                 </button>
+              </form>
+            ) : (
+              <form onSubmit={handleVerifyOtp} className="space-y-4">
+                <div className="px-3.5 py-2.5 rounded-2xl glass-inset text-xs text-center text-slate-700 dark:text-slate-300">
+                  {otpWaDelivered === false ? (
+                    <span className="text-amber-700 dark:text-amber-300 font-medium">
+                      Gagal kirim ke <strong>+{phoneInput}</strong>. Cek nomor & coba kirim ulang.
+                    </span>
+                  ) : (
+                    <>
+                      Kode OTP dikirim ke{" "}
+                      <strong className="text-[#0B0E14] dark:text-white tabular-nums">
+                        +{phoneInput}
+                      </strong>
+                      {otpStatusMsg && (
+                        <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          {otpStatusMsg}
+                        </div>
+                      )}
+                    </>
+                  )}
+                  {devOtpHint && (
+                    <div className="mt-2 pt-2 border-t glass-divider text-[#111318] dark:text-blue-300 font-medium">
+                      OTP Dev:{" "}
+                      <span className="font-mono font-bold tabular-nums tracking-wider">
+                        {devOtpHint}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    required
+                    placeholder="• • • • • •"
+                    aria-label="Kode OTP 6 digit"
+                    value={otpInput}
+                    onChange={(e) => setOtpInput(e.target.value)}
+                    className="w-full px-4 py-3.5 text-center tracking-[0.4em] font-bold text-xl tabular-nums rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] placeholder:text-slate-400/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                  />
+                </div>
+
+                {authError && (
+                  <div className="p-3 rounded-2xl glass-inset text-xs font-medium text-rose-700 dark:text-rose-400">
+                    {authError}
+                  </div>
+                )}
+
                 <button
-                  type="button"
-                  onClick={() => {
-                    setOtpStep("PHONE");
-                    setAuthError(null);
-                    setOtpWaDelivered(null);
-                    setOtpStatusMsg(null);
-                  }}
-                  className="w-full py-2.5 rounded-2xl glass-press glass-btn text-sm font-medium text-slate-600 dark:text-slate-300 cursor-pointer"
+                  type="submit"
+                  disabled={authLoading}
+                  className="w-full py-3.5 px-4 rounded-2xl text-white text-[15px] font-semibold glass-press glass-btn-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:opacity-50 cursor-pointer"
                 >
-                  Ganti Nomor WA
+                  {authLoading ? "Memverifikasi..." : "Masuk"}
                 </button>
-              </div>
-            </form>
-          )}
+
+                <div className="flex items-center justify-center gap-4 pt-1 text-xs font-semibold">
+                  <button
+                    type="button"
+                    disabled={authLoading}
+                    onClick={() => handleRequestOtp()}
+                    className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    Kirim Ulang
+                  </button>
+                  <span className="text-slate-400/50">•</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOtpStep("PHONE");
+                      setAuthError(null);
+                      setOtpWaDelivered(null);
+                      setOtpStatusMsg(null);
+                    }}
+                    className="text-slate-600 dark:text-slate-300 hover:underline cursor-pointer"
+                  >
+                    Ganti Nomor
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+
+          <p className="text-[11px] font-medium text-slate-600/80 dark:text-slate-400/80 text-center mt-5">
+            OTP via WhatsApp • Mode Offline
+          </p>
         </div>
       </div>
     );
@@ -1276,15 +1278,21 @@ export default function App() {
                 className="w-9 h-9 rounded-full object-cover ring-1 ring-white/40 shadow-sm shrink-0"
               />
             ) : (
-              <div className="w-9 h-9 rounded-full glass-btn-primary font-extrabold text-sm flex items-center justify-center shrink-0">
-                <span className="md:hidden">{(user.name || "W").slice(0, 1).toUpperCase()}</span>
-                <span className="hidden md:inline">W</span>
-              </div>
+              <>
+                <div className="md:hidden w-9 h-9 rounded-full glass-btn-primary font-extrabold text-sm flex items-center justify-center shrink-0">
+                  {(user.name || "W").slice(0, 1).toUpperCase()}
+                </div>
+                <img
+                  src="/icon-192.png"
+                  alt="SiWowok"
+                  className="hidden md:block w-9 h-9 rounded-xl object-cover ring-1 ring-white/25 shadow-sm shrink-0"
+                />
+              </>
             )}
             <div className="min-w-0 watch-hide">
               <div className="font-bold text-sm text-[#0B0E14] dark:text-[#F4F6FA] leading-tight truncate">
                 <span className="md:hidden">Halo, {user.name}</span>
-                <span className="hidden md:inline">Wowok</span>
+                <span className="hidden md:inline">SiWowok</span>
               </div>
               <div className="hidden md:block text-[11px] text-slate-600 dark:text-slate-300/75 truncate">
                 {user.name}

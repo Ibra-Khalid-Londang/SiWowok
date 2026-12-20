@@ -144,7 +144,7 @@ Panduan langkah demi langkah (swap, volume `/data`, pairing WA melalui SSH tunne
 
 ### Unduh APK Siap Pasang (GitHub Releases)
 Setiap tag rilis (`v*`) otomatis memicu GitHub Actions ([`build-android-apk.yml`](.github/workflows/build-android-apk.yml)) untuk mem-build dan menandatangani APK ARM64 secara gratis di cloud:
-- Unduh **`SiWowok-v1.0.3-arm64.apk`** dari halaman [**GitHub Releases**](https://github.com/Ibra-Khalid-Londang/SiWowok/releases).
+- Unduh **`SiWowok-v1.0.4-arm64.apk`** dari halaman [**GitHub Releases**](https://github.com/Ibra-Khalid-Londang/SiWowok/releases).
 
 ### Build Manual di Lokal
 Pastikan Android Studio SDK & NDK sudah terpasang, lalu jalankan dari folder `frontend/`:
