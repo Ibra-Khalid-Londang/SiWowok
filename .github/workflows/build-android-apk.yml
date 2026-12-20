@@ -1,0 +1,164 @@
+name: Build Android APK
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: "Backend API base URL compiled into the APK"
+        required: false
+        default: "http://48.193.41.5"
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Signed ARM64 APK (Tauri v2)
+    runs-on: ubuntu-latest
+    env:
+      API_URL: ${{ github.event.inputs.api_base_url || 'http://48.193.41.5' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Rust toolchain with Android ARM64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies (Tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "frontend/src-tauri"
+
+      - name: Configure Android SDK and NDK environment
+        shell: bash
+        run: |
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR=$(ls -d "$SDK_DIR"/ndk/* 2>/dev/null | sort -V | tail -n1)
+          BUILD_TOOLS_DIR=$(ls -d "$SDK_DIR"/build-tools/* 2>/dev/null | sort -V | tail -n1)
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "$SDK_DIR/platform-tools" >> "$GITHUB_PATH"
+          echo "$BUILD_TOOLS_DIR" >> "$GITHUB_PATH"
+          echo "Using SDK=$SDK_DIR NDK=$NDK_DIR BUILD_TOOLS=$BUILD_TOOLS_DIR"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Generate Tauri app icons
+        working-directory: frontend
+        run: npx --yes @tauri-apps/cli@2 icon src-tauri/app-icon.png
+
+      - name: Initialize Tauri Android project
+        working-directory: frontend
+        run: npx --yes @tauri-apps/cli@2 android init --ci
+
+      - name: Enable cleartext HTTP traffic in AndroidManifest.xml (for IP server)
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest = Path("frontend/src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          text = manifest.read_text(encoding="utf-8")
+          if 'android:usesCleartextTraffic=' not in text:
+              text = text.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+              manifest.write_text(text, encoding="utf-8")
+              print("Patched AndroidManifest.xml with usesCleartextTraffic=true")
+          else:
+              print("usesCleartextTraffic already present")
+          PY
+
+      - name: Build Android ARM64 release APK
+        working-directory: frontend
+        run: VITE_API_BASE_URL="$API_URL" npx --yes @tauri-apps/cli@2 android build --apk --target aarch64
+
+      - name: Align and sign APK
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          VERSION="${GITHUB_REF_NAME:-v1.0.0}"
+          if [[ "$VERSION" != v* ]]; then VERSION="v1.0.0"; fi
+          OUT_APK="SiWowok-${VERSION}-arm64.apk"
+
+          RAW_APK=$(find frontend/src-tauri/gen/android/app/build/outputs/apk -type f -name "*release*.apk" | head -n1)
+          if [[ -z "$RAW_APK" ]]; then
+            echo "ERROR: No release APK found"
+            find frontend/src-tauri/gen/android/app/build/outputs/apk -type f || true
+            exit 1
+          fi
+          echo "Found raw APK: $RAW_APK"
+
+          if [[ -n "$KEYSTORE_B64" ]]; then
+            echo "$KEYSTORE_B64" | base64 -d > release.keystore
+            KS_PASS="${KEYSTORE_PASS}"
+            ALIAS="${KEY_ALIAS:-siwowok}"
+            K_PASS="${KEY_PASS:-$KS_PASS}"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured; generating signing keystore for standalone release APK."
+            KS_PASS="siwowok-release-2026"
+            ALIAS="siwowok"
+            K_PASS="$KS_PASS"
+            keytool -genkeypair -v -keystore release.keystore -alias "$ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -dname "CN=SiWowok,O=SiWowok,C=ID"
+          fi
+
+          zipalign -f -p 4 "$RAW_APK" aligned.apk
+          apksigner sign --ks release.keystore --ks-key-alias "$ALIAS" \
+            --ks-pass "pass:$KS_PASS" --key-pass "pass:$K_PASS" \
+            --out "$OUT_APK" aligned.apk
+          apksigner verify "$OUT_APK"
+          rm -f aligned.apk release.keystore
+
+          SIZE_MB=$(du -m "$OUT_APK" | cut -f1)
+          echo "SIGNED_APK=$OUT_APK" >> "$GITHUB_ENV"
+          echo "Built signed APK: $OUT_APK (~${SIZE_MB} MB)"
+          ls -lh "$OUT_APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.SIGNED_APK }}
+          path: ${{ env.SIGNED_APK }}
+
+      - name: Publish GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "SiWowok ${{ github.ref_name }}"
+          body: |
+            Rilis resmi **SiWowok ${{ github.ref_name }}** — Asisten Dompet & Keuangan Pintar (Web, WhatsApp AI & Android APK).
+
+            ### Unduhan Android
+            - **`${{ env.SIGNED_APK }}`** — APK ARM64 (*signed*), siap dipasang langsung di HP Android modern.
+
+            ### Catatan
+            - Terhubung ke backend cloud SiWowok (`http://48.193.41.5`).
+            - Mendukung mode *offline-first* (IndexedDB) & sinkronisasi otomatis saat kembali online.
+            - 3 pilihan tema (*Crystal Glass*, *Clean Minimal*, *Velvet Violet*) — masing-masing Terang & Gelap.
+          files: ${{ env.SIGNED_APK }}

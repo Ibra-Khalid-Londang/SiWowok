@@ -8,8 +8,9 @@
 [![React](https://img.shields.io/badge/Frontend-React%20%2B%20TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](frontend/)
 [![SQLite](https://img.shields.io/badge/Database-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white)](backend/migrations/)
 [![Tauri](https://img.shields.io/badge/Mobile-Tauri%20v2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](frontend/src-tauri/)
-[![Gemini AI](https://img.shields.io/badge/AI-Gemini%20Multimodal-4285F4?style=flat-square&logo=google&logoColor=white)](backend/src/wowok_ai.rs)
-[![Docker](https://img.shields.io/badge/Deploy-Docker%20%2B%20Caddy-2496ED?style=flat-square&logo=docker&logoColor=white)](Dockerfile)
+[![CI](https://img.shields.io/github/actions/workflow/status/Ibra-Khalid-Londang/SiWowok/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/Ibra-Khalid-Londang/SiWowok/actions/workflows/ci.yml)
+[![Android APK](https://img.shields.io/github/actions/workflow/status/Ibra-Khalid-Londang/SiWowok/build-android-apk.yml?style=flat-square&label=Android%20APK)](https://github.com/Ibra-Khalid-Londang/SiWowok/actions/workflows/build-android-apk.yml)
+[![Release](https://img.shields.io/github/v/release/Ibra-Khalid-Londang/SiWowok?style=flat-square&color=2563EB)](https://github.com/Ibra-Khalid-Londang/SiWowok/releases)
 
 Catat pemasukan, pengeluaran, dan transfer cukup dari **WhatsApp**, **Web/PWA**, **HP**, hingga **Smartwatch** — ringan, *offline-first*, dan aman untuk penggunaan pribadi maupun multi-pengguna.
 
@@ -135,15 +136,35 @@ Panduan langkah demi langkah (swap, volume `/data`, pairing WA melalui SSH tunne
 
 ---
 
-## Build Aplikasi Android (Tauri v2)
+## Unduh & Build Aplikasi Android (Tauri v2)
 
+### Unduh APK Siap Pasang (GitHub Releases)
+Setiap tag rilis (`v*`) otomatis memicu GitHub Actions ([`build-android-apk.yml`](.github/workflows/build-android-apk.yml)) untuk mem-build dan menandatangani APK ARM64 secara gratis di cloud:
+- Unduh **`SiWowok-v1.0.0-arm64.apk`** dari halaman [**GitHub Releases**](https://github.com/Ibra-Khalid-Londang/SiWowok/releases).
+
+### Build Manual di Lokal
 Pastikan Android Studio SDK & NDK sudah terpasang, lalu jalankan dari folder `frontend/`:
 
 ```bash
 cd frontend
-npx @tauri-apps/cli@latest android init
-VITE_API_BASE_URL=https://domain-kamu.com npx @tauri-apps/cli@latest android build
+npx @tauri-apps/cli@2 icon src-tauri/app-icon.png
+npx @tauri-apps/cli@2 android init
+VITE_API_BASE_URL=https://domain-kamu.com npx @tauri-apps/cli@2 android build --apk --target aarch64
 ```
+
+---
+
+## Strategi Branching
+
+Repository ini mengikuti alur **GitFlow** agar riwayat rilis dan pengembangan tetap terstruktur:
+
+| Branch | Fungsi |
+| --- | --- |
+| `main` | Kode stabil produksi (setiap rilis ditandai tag semantik seperti `v1.0.0`) |
+| `develop` | Integrasi fitur & pengujian sebelum naik ke rilis |
+| `release/*` | Persiapan versi rilis, dokumentasi, dan finalisasi metadata |
+| `feat/*` | Pengembangan fitur baru (mis. `feat/mobile-android-apk`) |
+| `ci/*` | Konfigurasi otomasi CI/CD & workflow build (mis. `ci/automated-checks`) |
 
 ---
 
