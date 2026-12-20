@@ -222,8 +222,10 @@ jobs:
                   }}
 
                   private fun pushSafeAreaInsets() {{
-                      val wv = findWebView(findViewById(android.R.id.content)) ?: return
-                      val js = "document.documentElement.style.setProperty('--android-safe-top','${{topInsetDp}}px');document.documentElement.style.setProperty('--android-safe-bottom','${{bottomInsetDp}}px');"
+                      val root: View? = findViewById(android.R.id.content)
+                      val wv = findWebView(root) ?: return
+                      val js = "document.documentElement.style.setProperty('--android-safe-top','" + topInsetDp + "px');" +
+                          "document.documentElement.style.setProperty('--android-safe-bottom','" + bottomInsetDp + "px');"
                       wv.post {{
                           wv.evaluateJavascript(js, null)
                       }}
