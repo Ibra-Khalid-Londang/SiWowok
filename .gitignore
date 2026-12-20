@@ -3,6 +3,7 @@
 **/node_modules/
 **/dist/
 *.tsbuildinfo
+frontend/src-tauri/gen/
 
 # Environment, Secrets & Local Database
 .env
@@ -13,6 +14,8 @@
 *.db-wal
 *.pem
 *.key
+*.keystore
+*.jks
 
 # WhatsApp Bridge Runtime Session
 wa-bridge/auth_session/

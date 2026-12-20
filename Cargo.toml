@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "backend",
 ]
+exclude = [
+    "frontend/src-tauri",
+]
 
 [workspace.package]
 version = "0.1.0"
