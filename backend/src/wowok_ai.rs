@@ -4,6 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::{
@@ -666,6 +667,18 @@ Balas HANYA dalam format JSON valid dengan struktur persis ini:
         .map_err(|e| AppError::Internal(format!("JSON Groq tidak valid: {}", e)))
 }
 
+fn gemini_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .expect("Gagal membangun HTTP client Gemini")
+    })
+}
+
 async fn call_gemini_json(
     api_key: &str,
     system_instruction: &str,
@@ -731,15 +744,16 @@ async fn call_gemini_json(
         json!(user_text)
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| AppError::Internal(format!("Gagal membangun HTTP client Gemini: {}", e)))?;
+    let client = gemini_http_client();
+    let req_timeout = if receipt_image.is_some() {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(8)
+    };
     let models = [
-        "gemini-3.8-flash",
-        "gemini-3.5-flash",
-        "gemini-4-hydrogen",
         "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.8-flash",
     ];
     let mut last_err = String::new();
     let mut resp_json_opt: Option<Value> = None;
@@ -762,6 +776,7 @@ async fn call_gemini_json(
             .header("x-goog-api-key", api_key)
             .header("Api-Revision", "2026-05-20")
             .header("Content-Type", "application/json")
+            .timeout(req_timeout)
             .json(&body)
             .send()
             .await;
