@@ -10,7 +10,12 @@ import type {
   Wallet,
 } from "./types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "";
+const IS_NATIVE_SHELL =
+  typeof window !== "undefined" &&
+  ("__TAURI_INTERNALS__" in window || window.location.hostname === "tauri.localhost");
+
+const API_BASE =
+  import.meta.env.VITE_API_BASE_URL || (IS_NATIVE_SHELL ? "http://48.193.41.5" : "");
 
 export function getSavedToken(): string | null {
   return localStorage.getItem("wowok_token");
@@ -51,10 +56,15 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set("Content-Type", "application/json");
   }
 
-  const resp = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers,
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+    });
+  } catch {
+    throw new Error("Gagal terhubung ke server SiWowok. Periksa koneksi internet lalu coba lagi.");
+  }
 
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || data.ok === false) {
@@ -478,7 +488,7 @@ export async function uploadReceiptToWowok(file: File, caption: string) {
   });
 }
 
-export const APP_VERSION = "1.0.4";
+export const APP_VERSION = "1.0.5";
 
 export interface AppVersionInfo {
   ok: boolean;

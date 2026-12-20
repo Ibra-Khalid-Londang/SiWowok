@@ -17,6 +17,7 @@ mod wowok_ai;
 mod tests;
 
 use axum::{
+    http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ORIGIN},
     middleware,
     routing::{get, patch, post},
     Json, Router,
@@ -52,7 +53,7 @@ pub fn build_router(state: AppState, rate_limiter: security::RateLimiter) -> Rou
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT, ORIGIN]);
 
     Router::new()
         .route("/api/health", get(health_check))
