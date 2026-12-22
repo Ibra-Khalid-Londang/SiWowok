@@ -123,13 +123,14 @@ export function GlassDock<T extends string>({
           />
         </svg>
 
-        {/* Layer 3: Floating illuminated glass orb inside the concave cradle */}
+        {/* Layer 3: Floating illuminated Liquid Glass orb with specular arc */}
         <div
-          className="glass-dock-orb absolute top-[-4px] w-[46px] h-[46px] rounded-full flex items-center justify-center pointer-events-none"
+          className="glass-dock-orb absolute top-[-4px] w-[46px] h-[46px] rounded-full flex items-center justify-center pointer-events-none overflow-hidden"
           style={{ left: `${cx}px` }}
           aria-hidden="true"
         >
-          {items[activeIdx]?.icon}
+          <span className="absolute top-[2px] inset-x-[6px] h-[15px] rounded-full bg-gradient-to-b from-white/55 to-transparent pointer-events-none" />
+          <span className="relative z-10">{items[activeIdx]?.icon}</span>
         </div>
 
         {/* Layer 4: 4 accessible touch buttons */}

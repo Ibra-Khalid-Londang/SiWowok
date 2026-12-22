@@ -1,6 +1,6 @@
 [package]
 name = "wowok-mobile-shell"
-version = "1.0.8"
+version = "1.0.9"
 description = "Shell Aplikasi HP & Desktop Ringan SiWowok berbasis Tauri v2 (Rust)"
 edition = "2021"
 

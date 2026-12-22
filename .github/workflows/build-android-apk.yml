@@ -218,7 +218,7 @@ jobs:
                       @JavascriptInterface
                       fun openExternalUrl(url: String) {{
                           val clean = url.trim()
-                          if (!clean.startsWith("https://") && !clean.startsWith("http://")) return
+                          if (!clean.startsWith("https://github.com/Ibra-Khalid-Londang/SiWowok/")) return
                           runOnUiThread {{
                               try {{
                                   val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))

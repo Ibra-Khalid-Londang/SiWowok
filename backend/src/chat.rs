@@ -14,8 +14,9 @@ use crate::{
     models::{Category, Transaction, User, Wallet},
     transactions::{create_transaction_internal, CreateTransactionPayload},
     wowok_ai::{
-        apply_anti_stalling_guardrail, call_llm_wowok, detect_confirm_command, format_rupiah,
-        smart_local_fallback, ConfirmMode, DraftTxItem, WowokIntent,
+        apply_anti_stalling_guardrail, call_llm_wowok, detect_confirm_command,
+        extract_indonesian_amount, format_rupiah, smart_local_fallback,
+        try_quick_draft_correction, ConfirmMode, DraftTxItem, WowokIntent,
     },
     AppState,
 };
@@ -451,9 +452,20 @@ pub async fn process_wowok_turn(
 
     let latest_pending_items = active_drafts.last().map(|d| d.items.as_slice());
 
+    // 1b. Fast-path deterministik: jika ADA draft menggantung & user hanya mengoreksi dompet/tipe/nominal
+    // (mis. "Bank BSI", "BSI bukan tunai", "pake GoPay"), update draft di tempat TANPA duplikasi!
+    let quick_correction = if receipt_image.is_none() {
+        latest_pending_items
+            .and_then(|pending| try_quick_draft_correction(trimmed, pending, &wallets, &categories))
+    } else {
+        None
+    };
+
     // 2. AI-FIRST BRAIN: Jika API Key tersedia (Gemini atau Groq), SEMUA pesan dipikirkan oleh LLM beneran!
-    // Ditambah guardrail deterministik anti-jawaban menunda/bloon.
-    let intent: WowokIntent = if let Some(ref api_key) = state.config.gemini_api_key {
+    // Ditambah guardrail deterministik anti-jawaban menunda/bloon/halusinasi.
+    let intent: WowokIntent = if let Some(correction_intent) = quick_correction {
+        correction_intent
+    } else if let Some(ref api_key) = state.config.gemini_api_key {
         let raw_intent = match call_llm_wowok(
             api_key,
             &user.name,
@@ -490,6 +502,7 @@ pub async fn process_wowok_turn(
             &recent_txs,
             &categories,
             &recent_chats,
+            user.default_wallet_id.as_deref(),
         )
     } else if receipt_image.is_some() {
         WowokIntent::AskFinance {
@@ -514,6 +527,55 @@ pub async fn process_wowok_turn(
             items,
             wowok_comment,
         } => {
+            // Anti-duplikasi hanya bila user jelas TIDAK menyebut nominal digit maupun terbilang baru
+            // (mis. koreksi dompet/tipe), dan wajib state-guard user_id + status = 'PENDING'
+            let low_trim = trimmed.to_lowercase();
+            let has_spelled_amount = [
+                "ribu", "juta", "ratus", "puluh", "belas", "seribu", "sejuta", "goceng",
+                "ceban", "noban", "gocap", "goban", "cepek", "seceng", "noceng",
+            ]
+            .iter()
+            .any(|w| low_trim.contains(w));
+
+            if !active_drafts.is_empty()
+                && receipt_image.is_none()
+                && extract_indonesian_amount(trimmed).is_none()
+                && !has_spelled_amount
+            {
+                let latest = active_drafts.last().unwrap();
+                let items_json = serde_json::to_string(&items)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let res = sqlx::query(
+                    "UPDATE pending_confirmations SET items_json = ?, wowok_comment = ?
+                     WHERE id = ? AND user_id = ? AND status = 'PENDING'",
+                )
+                .bind(&items_json)
+                .bind(&wowok_comment)
+                .bind(&latest.id)
+                .bind(user_id)
+                .execute(&state.db)
+                .await?;
+
+                if res.rows_affected() > 0 {
+                    let reply = format!(
+                        "{}\n\n{}\n\nSekarang udah bener? Balas *Ya* buat simpan ya!",
+                        wowok_comment,
+                        format_draft_items_summary(&items)
+                    );
+
+                    let all_pending = fetch_active_pending_drafts(&state.db, user_id).await?;
+                    let quick_actions = build_actions_for_pending(&all_pending);
+                    save_chat_log(&state.db, user_id, channel, "WOWOK", &reply, None).await?;
+
+                    return Ok(WowokChatResult {
+                        reply,
+                        pending_drafts: all_pending,
+                        quick_actions,
+                        saved_transactions: vec![],
+                    });
+                }
+            }
+
             let older_drafts = active_drafts;
 
             let draft_id = Uuid::now_v7().to_string();
@@ -576,11 +638,13 @@ pub async fn process_wowok_turn(
                 let items_json = serde_json::to_string(&items)
                     .map_err(|e| AppError::Internal(e.to_string()))?;
                 sqlx::query(
-                    "UPDATE pending_confirmations SET items_json = ?, wowok_comment = ? WHERE id = ?",
+                    "UPDATE pending_confirmations SET items_json = ?, wowok_comment = ?
+                     WHERE id = ? AND user_id = ? AND status = 'PENDING'",
                 )
                 .bind(&items_json)
                 .bind(&wowok_comment)
                 .bind(&latest.id)
+                .bind(user_id)
                 .execute(&state.db)
                 .await?;
             } else {
