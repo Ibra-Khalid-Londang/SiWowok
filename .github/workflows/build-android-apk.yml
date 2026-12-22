@@ -268,6 +268,7 @@ jobs:
                   private var topInsetDp: Int = 0
                   private var bottomInsetDp: Int = 0
                   private var bridgeAttached: Boolean = false
+                  private var mainWebView: WebView? = null
                   private val isDownloading = AtomicBoolean(false)
                   private var pendingInstallFile: File? = null
 
@@ -299,7 +300,7 @@ jobs:
                       payload.put("message", message)
                       val js = "window.__siwowokUpdateEvent && window.__siwowokUpdateEvent(" + payload.toString() + ");"
                       runOnUiThread {{
-                          val wv = findWebView(findViewById(android.R.id.content))
+                          val wv = mainWebView ?: findWebView(findViewById(android.R.id.content))
                           wv?.evaluateJavascript(js, null)
                       }}
                   }}
@@ -530,18 +531,30 @@ jobs:
                       return null
                   }}
 
-                  private fun pushSafeAreaInsets() {{
-                      val root: View? = findViewById(android.R.id.content)
-                      val wv = findWebView(root) ?: return
+                  private fun attachNativeBridge(wv: WebView) {{
+                      mainWebView = wv
                       if (!bridgeAttached) {{
                           bridgeAttached = true
                           wv.addJavascriptInterface(NativeBridge(), "SiWowokNative")
                       }}
+                  }}
+
+                  private fun pushSafeAreaInsets() {{
+                      val root: View? = findViewById(android.R.id.content)
+                      val wv = mainWebView ?: findWebView(root) ?: return
+                      attachNativeBridge(wv)
                       val js = "document.documentElement.style.setProperty('--android-safe-top','" + topInsetDp + "px');" +
                           "document.documentElement.style.setProperty('--android-safe-bottom','" + bottomInsetDp + "px');"
                       wv.post {{
                           wv.evaluateJavascript(js, null)
                       }}
+                  }}
+
+                  override fun onWebViewCreate(webView: WebView) {{
+                      super.onWebViewCreate(webView)
+                      // Attach SiWowokNative BEFORE the initial HTML/JS loads so cold start always sees it
+                      attachNativeBridge(webView)
+                      pushSafeAreaInsets()
                   }}
 
                   override fun onCreate(savedInstanceState: Bundle?) {{
@@ -649,6 +662,14 @@ jobs:
             exit 1
           }
           echo "Verified: cleartext HTTP, networkSecurityConfig, REQUEST_INSTALL_PACKAGES, and UpdateFileProvider present in compiled APK."
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("$OUT_APK", "r") as zf:
+              dex_blobs = b"".join(zf.read(n) for n in zf.namelist() if n.endswith(".dex"))
+          for marker in (b"SiWowokNative", b"startInAppUpdate", b"supportsInAppUpdate", b"onWebViewCreate"):
+              assert marker in dex_blobs, f"Missing {marker!r} in compiled APK classes.dex!"
+          print("Verified DEX markers: SiWowokNative, startInAppUpdate, supportsInAppUpdate, onWebViewCreate")
+          PY
 
           rm -f aligned.apk release.keystore
 
