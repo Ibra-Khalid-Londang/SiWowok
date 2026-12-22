@@ -68,6 +68,10 @@ import {
 } from "./exportReport";
 import { formatRupiah, localDb } from "./offlineDb";
 import { GlassDock } from "./GlassDock";
+import {
+  LiquidGlassDatePicker,
+  LiquidGlassSelect,
+} from "./LiquidGlassPickers";
 import { triggerGlassRipple, updateGlassGlare } from "./touchFx";
 import {
   WALLET_BRANDS,
@@ -193,17 +197,65 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+function isNativeAndroid(): boolean {
+  const native = (
+    window as unknown as {
+      SiWowokNative?: { openExternalUrl?: (target: string) => void };
+    }
+  ).SiWowokNative;
+  return Boolean(native?.openExternalUrl);
+}
+
+async function forceReloadWebApp() {
+  if (navigator.onLine) {
+    try {
+      if ("caches" in window) {
+        const keys = await window.caches.keys();
+        await Promise.all(keys.map((k) => window.caches.delete(k)));
+      }
+      if ("serviceWorker" in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.update()));
+      }
+    } catch {
+      // Abaikan error cache cleanup dan tetap muat ulang
+    }
+  }
+  window.location.reload();
+}
+
+const ALLOWED_EXTERNAL_ORIGIN = "https://github.com";
+const ALLOWED_EXTERNAL_PATH_PREFIX = "/Ibra-Khalid-Londang/SiWowok/";
+const SAFE_RELEASES_FALLBACK = "https://github.com/Ibra-Khalid-Londang/SiWowok/releases";
+
+function sanitizeReleaseUrl(raw: string): string {
+  try {
+    const parsed = new URL(raw);
+    if (
+      parsed.protocol === "https:" &&
+      parsed.origin === ALLOWED_EXTERNAL_ORIGIN &&
+      parsed.pathname.startsWith(ALLOWED_EXTERNAL_PATH_PREFIX)
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    // URL tidak valid, gunakan fallback resmi
+  }
+  return SAFE_RELEASES_FALLBACK;
+}
+
 function openExternalUrl(url: string) {
+  const safeUrl = sanitizeReleaseUrl(url);
   const native = (
     window as unknown as {
       SiWowokNative?: { openExternalUrl?: (target: string) => void };
     }
   ).SiWowokNative;
   if (native?.openExternalUrl) {
-    native.openExternalUrl(url);
+    native.openExternalUrl(safeUrl);
     return;
   }
-  window.open(url, "_blank", "noopener,noreferrer");
+  window.open(safeUrl, "_blank", "noopener,noreferrer");
 }
 
 function parseIsoDate(iso: string): Date {
@@ -347,10 +399,12 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const lastVersionRef = useRef<string | null>(null);
 
-  // Cek pembaruan APK dari backend Rust (/api/app/version)
+  // Cek pembaruan wajib APK/Web dari backend Rust (/api/app/version)
   const [availableUpdate, setAvailableUpdate] = useState<AppVersionInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState<boolean>(false);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const lastUpdateCheckAtRef = useRef<number>(0);
+  const notifiedVersionRef = useRef<string | null>(null);
 
   // Data Lokal (IndexedDB - bekerja 100% saat Offline!)
   const [wallets, setWallets] = useState<Wallet[]>([]);
@@ -452,26 +506,58 @@ export default function App() {
   // Paginasi Riwayat Transaksi Anti-Lemot
   const [visibleTxLimit, setVisibleTxLimit] = useState(50);
 
-  // Cek otomatis rilis APK terbaru saat online
+  // Cek otomatis rilis terbaru saat buka app, saat online, dan saat app kembali ke layar (throttled 3 mnt)
+  const runAutoUpdateCheck = useCallback(async (forceFresh = false) => {
+    const now = Date.now();
+    if (!forceFresh && now - lastUpdateCheckAtRef.current < 3 * 60 * 1000) {
+      return;
+    }
+    lastUpdateCheckAtRef.current = now;
+    const info = await fetchLatestAppVersion(forceFresh);
+    if (!info) return;
+    if (isNewerSemver(APP_VERSION, info.latest_version)) {
+      setAvailableUpdate(info);
+      if (
+        notifiedVersionRef.current !== info.latest_version &&
+        "Notification" in window &&
+        Notification.permission === "granted"
+      ) {
+        notifiedVersionRef.current = info.latest_version;
+        const sizeTxt = info.apk_size_label || "~6 MB";
+        try {
+          new Notification(`Pembaruan SiWowok v${info.latest_version}`, {
+            body: `Wajib perbarui (${sizeTxt}) untuk fitur AI terbaru, Liquid Glass & perbaikan bug.`,
+            icon: "/icon-192.png",
+          });
+        } catch {
+          // Notification API tidak selalu diizinkan di WebView Android
+        }
+      }
+    } else {
+      setAvailableUpdate(null);
+    }
+  }, []);
+
   useEffect(() => {
     if (!isOnline) return;
-    let active = true;
-    fetchLatestAppVersion().then((info) => {
-      if (!active || !info) return;
-      if (isNewerSemver(APP_VERSION, info.latest_version)) {
-        setAvailableUpdate(info);
+    void runAutoUpdateCheck(false);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void runAutoUpdateCheck(false);
       }
-    });
-    return () => {
-      active = false;
     };
-  }, [isOnline]);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isOnline, runAutoUpdateCheck]);
 
   const handleManualUpdateCheck = useCallback(async () => {
     if (checkingUpdate) return;
     setCheckingUpdate(true);
     try {
-      const info = await fetchLatestAppVersion();
+      const info = await fetchLatestAppVersion(true);
+      lastUpdateCheckAtRef.current = Date.now();
       if (!info) {
         showToast("Gagal memeriksa pembaruan (cek koneksi internet)");
         return;
@@ -479,7 +565,7 @@ export default function App() {
       if (isNewerSemver(APP_VERSION, info.latest_version)) {
         setAvailableUpdate(info);
         setUpdateDismissed(false);
-        showToast(`Pembaruan SiWowok v${info.latest_version} tersedia!`);
+        showToast(`Pembaruan wajib SiWowok v${info.latest_version} tersedia!`);
       } else {
         setAvailableUpdate(null);
         showToast(`SiWowok sudah versi terbaru (v${APP_VERSION})`);
@@ -1157,12 +1243,177 @@ export default function App() {
     }
   };
 
+  const renderMandatoryUpdateModal = () => {
+    if (!availableUpdate || updateDismissed) return null;
+    const sizeLabel = availableUpdate.apk_size_label || "~6 MB";
+    const nativeMode = isNativeAndroid();
+    const downloadUrl = availableUpdate.apk_url || availableUpdate.release_url;
+    // Cegah soft-lock di web jika rilis baru di GitHub hanya berupa APK & bundle server belum naik
+    const serverHasNewerWeb = isNewerSemver(
+      APP_VERSION,
+      availableUpdate.current_server_version
+    );
+    const isHardLocked =
+      availableUpdate.mandatory && (nativeMode || serverHasNewerWeb);
+    const highlights =
+      availableUpdate.highlights && availableUpdate.highlights.length > 0
+        ? availableUpdate.highlights
+        : [
+            "Peningkatan kecerdasan AI Wowok & konteks aplikasi",
+            "Tampilan Ultra Hyper Liquid Glass & animasi halus",
+            "Perbaikan bug, stabilitas, dan keamanan terbaru",
+          ];
+
+    return (
+      <div
+        style={{
+          paddingTop: "calc(var(--safe-top) + 16px)",
+          paddingBottom: "calc(var(--safe-bottom) + 16px)",
+        }}
+        className="fixed inset-0 z-[110] bg-slate-950/65 backdrop-blur-xl flex items-center justify-center px-4 liquid-backdrop-enter"
+        role="presentation"
+      >
+        <div
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="mandatory-update-title"
+          className="modal-enter glass-modal rounded-[30px] w-full max-w-[380px] p-5 sm:p-6 space-y-4 overflow-hidden"
+        >
+          {/* Icon + Liquid Pulse Ring */}
+          <div className="flex flex-col items-center text-center gap-3">
+            <div className="relative w-16 h-16 flex items-center justify-center">
+              <span
+                aria-hidden="true"
+                className="liquid-pulse-ring absolute inset-0 rounded-[22px] border-2 border-blue-400/70"
+              />
+              <img
+                src="/icon-192.png"
+                alt="SiWowok"
+                className="relative z-10 w-16 h-16 rounded-[20px] object-cover shadow-xl ring-1 ring-white/40"
+              />
+            </div>
+
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-500/15 dark:bg-blue-500/22 border border-blue-500/35 text-[11px] font-bold tracking-wide text-blue-700 dark:text-blue-200 uppercase">
+              <Download className="w-3 h-3" />
+              Pembaruan Wajib • v{availableUpdate.latest_version}
+            </div>
+
+            <div className="space-y-1">
+              <h2
+                id="mandatory-update-title"
+                className="text-lg font-extrabold text-[#0B0E14] dark:text-white leading-tight"
+              >
+                Wajib Perbarui SiWowok
+              </h2>
+              <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                Ada beberapa peningkatan penting untuk performa AI, tampilan baru, dan
+                stabilitas aplikasi agar pengalamanmu makin lancar.
+              </p>
+            </div>
+          </div>
+
+          {/* Highlights list */}
+          <div className="glass-inset rounded-2xl p-3.5 space-y-2">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Yang Baru di v{availableUpdate.latest_version}
+            </div>
+            <ul className="space-y-1.5">
+              {highlights.slice(0, 4).map((item, idx) => (
+                <li
+                  key={idx}
+                  className="flex items-start gap-2 text-xs text-[#0B0E14] dark:text-slate-100 leading-snug"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                  <span>{item}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          {/* Compact version & size pill */}
+          <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl glass-tile text-[11px] font-semibold">
+            <span className="text-slate-600 dark:text-slate-300 tabular-nums">
+              v{APP_VERSION} &rarr;{" "}
+              <strong className="text-[#0B0E14] dark:text-white">
+                v{availableUpdate.latest_version}
+              </strong>
+            </span>
+            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-bold tabular-nums">
+              Ringan • {sizeLabel}
+            </span>
+          </div>
+
+          {/* Primary CTAs */}
+          <div className="space-y-2 pt-0.5">
+            {nativeMode ? (
+              <button
+                type="button"
+                onPointerDown={triggerGlassRipple}
+                onClick={() => openExternalUrl(downloadUrl)}
+                className="glass-press glass-btn-primary w-full min-h-[48px] px-4 rounded-2xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Download className="w-4 h-4" />
+                Perbarui Sekarang ({sizeLabel})
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onPointerDown={triggerGlassRipple}
+                  onClick={() => void forceReloadWebApp()}
+                  className="glass-press glass-btn-primary w-full min-h-[48px] px-4 rounded-2xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                  Muat Ulang Versi Terbaru
+                </button>
+                {availableUpdate.apk_url && (
+                  <button
+                    type="button"
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => openExternalUrl(downloadUrl)}
+                    className="glass-press glass-btn w-full min-h-[42px] px-4 rounded-2xl text-xs font-bold text-[#0B0E14] dark:text-slate-100 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5 text-blue-500" />
+                    Unduh APK Android ({sizeLabel})
+                  </button>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              disabled={checkingUpdate || !isOnline}
+              onPointerDown={triggerGlassRipple}
+              onClick={handleManualUpdateCheck}
+              className="glass-press w-full min-h-[38px] rounded-2xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-[#0B0E14] dark:hover:text-white flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+              {checkingUpdate ? "Memeriksa status..." : "Cek Ulang Status"}
+            </button>
+
+            {!isHardLocked && (
+              <button
+                type="button"
+                onPointerDown={triggerGlassRipple}
+                onClick={() => setUpdateDismissed(true)}
+                className="glass-press w-full min-h-[34px] rounded-2xl text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-[#0B0E14] dark:hover:text-white cursor-pointer"
+              >
+                Lanjutkan dulu (ingatkan nanti)
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   // ==================== LAYAR LOGIN LIQUID GLASS ====================
   if (!token || !user) {
     return (
       <div className="min-h-dvh relative flex items-center justify-center p-5">
         <div className="glass-ambient-bg" aria-hidden="true" />
         <div className="glass-grain-layer" aria-hidden="true" />
+        {renderMandatoryUpdateModal()}
 
         <div
           className="fixed right-4 z-20"
@@ -1498,41 +1749,9 @@ export default function App() {
           </div>
         )}
 
-        {availableUpdate && !updateDismissed && (
-          <div className="watch-hide mb-4 px-4 py-3 rounded-2xl glass-card flex items-center justify-between gap-3">
-            <div className="min-w-0">
-              <div className="text-xs sm:text-sm font-bold text-[#0B0E14] dark:text-white truncate">
-                Pembaruan SiWowok v{availableUpdate.latest_version} tersedia
-              </div>
-              <div className="text-[11px] text-slate-600 dark:text-slate-300/80">
-                Versi saat ini v{APP_VERSION} &bull; Unduh APK terbaru langsung dari GitHub Releases
-              </div>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() =>
-                  openExternalUrl(availableUpdate.apk_url || availableUpdate.release_url)
-                }
-                className="glass-press glass-btn-primary px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer"
-              >
-                Unduh APK
-              </button>
-              <button
-                type="button"
-                onClick={() => setUpdateDismissed(true)}
-                aria-label="Tutup pemberitahuan update"
-                className="glass-press glass-btn p-1.5 rounded-xl text-slate-600 dark:text-slate-300 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
-
         {/* ==================== TAB 1: DASHBOARD BENTO LIQUID GLASS ==================== */}
         {activeTab === "dashboard" && (
-          <div className="space-y-3.5 sm:space-y-5">
+          <div key="tab-dashboard" className="page-liquid-enter space-y-3.5 sm:space-y-5">
             {/* BARIS 1 BENTO: HERO SALDO (7) + AKSI CEPAT & ARUS KAS (5) */}
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 sm:gap-5">
               {/* Hero Balance Glass Card */}
@@ -2015,7 +2234,7 @@ export default function App() {
 
         {/* ==================== TAB 2: RUANG CHAT WOWOK ==================== */}
         {activeTab === "chat" && (
-          <div className="glass-card rounded-3xl overflow-hidden flex flex-col w-full min-w-0 h-[calc(100dvh-var(--safe-top)-11.4rem)] min-h-[260px] md:h-[calc(100dvh-8.2rem)] md:min-h-[420px]">
+          <div key="tab-chat" className="page-liquid-enter glass-card rounded-3xl overflow-hidden flex flex-col w-full min-w-0 h-[calc(100dvh-var(--safe-top)-11.4rem)] min-h-[260px] md:h-[calc(100dvh-8.2rem)] md:min-h-[420px]">
             <div className="px-3.5 sm:px-5 py-3 border-b glass-divider flex items-center justify-between gap-2.5 shrink-0">
               <div className="flex items-center gap-3 min-w-0">
                 <div className="relative shrink-0">
@@ -2115,7 +2334,7 @@ export default function App() {
                     return (
                       <div
                         key={msg.id}
-                        className={`flex ${isUser ? "justify-end" : "justify-start"}`}
+                        className={`chat-bubble-in flex ${isUser ? "justify-end" : "justify-start"}`}
                       >
                         <div
                           className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-3.5 py-2.5 text-[13.5px] sm:text-sm leading-relaxed break-words ${
@@ -2223,7 +2442,7 @@ export default function App() {
 
         {/* ==================== TAB 3: RIWAYAT TRANSAKSI ==================== */}
         {activeTab === "transactions" && (
-          <div className="space-y-5">
+          <div key="tab-transactions" className="page-liquid-enter space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-1">
               <div>
                 <h2 className="text-lg font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
@@ -2255,29 +2474,80 @@ export default function App() {
                 />
               </div>
 
-              <select
+              <LiquidGlassSelect
                 value={filterWallet}
-                onChange={(e) => setFilterWallet(e.target.value)}
-                className="w-full min-w-0 px-3.5 h-11 rounded-xl glass-inset text-[15px] sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-              >
-                <option value="ALL">Semua Dompet</option>
-                {wallets.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </select>
+                onChange={setFilterWallet}
+                sheetTitle="Filter Dompet"
+                ariaLabel="Filter dompet"
+                compact
+                className="h-11 rounded-xl"
+                options={[
+                  {
+                    value: "ALL",
+                    label: "Semua Dompet",
+                    icon: (
+                      <span className="w-7 h-7 rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-300 flex items-center justify-center">
+                        <WalletIcon className="w-3.5 h-3.5" />
+                      </span>
+                    ),
+                  },
+                  ...wallets.map((w) => ({
+                    value: w.id,
+                    label: w.name,
+                    subtitle: formatRupiah(w.balance),
+                    badge: user.default_wallet_id === w.id ? "Utama" : undefined,
+                    icon: <WalletBrandBadge brand={resolveWalletBrand(w)} size="sm" />,
+                  })),
+                ]}
+              />
 
-              <select
+              <LiquidGlassSelect
                 value={filterType}
-                onChange={(e) => setFilterType(e.target.value)}
-                className="w-full min-w-0 px-3.5 h-11 rounded-xl glass-inset text-[15px] sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-              >
-                <option value="ALL">Semua Jenis Transaksi</option>
-                <option value="EXPENSE">Pengeluaran</option>
-                <option value="INCOME">Pemasukan</option>
-                <option value="TRANSFER">Pindah Saldo (Transfer)</option>
-              </select>
+                onChange={setFilterType}
+                sheetTitle="Filter Jenis Transaksi"
+                ariaLabel="Filter jenis transaksi"
+                compact
+                searchable={false}
+                className="h-11 rounded-xl"
+                options={[
+                  {
+                    value: "ALL",
+                    label: "Semua Jenis Transaksi",
+                    icon: (
+                      <span className="w-7 h-7 rounded-xl bg-slate-500/15 text-slate-600 dark:text-slate-300 flex items-center justify-center">
+                        <History className="w-3.5 h-3.5" />
+                      </span>
+                    ),
+                  },
+                  {
+                    value: "EXPENSE",
+                    label: "Pengeluaran",
+                    icon: (
+                      <span className="w-7 h-7 rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                      </span>
+                    ),
+                  },
+                  {
+                    value: "INCOME",
+                    label: "Pemasukan",
+                    icon: (
+                      <span className="w-7 h-7 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                        <ArrowDownLeft className="w-3.5 h-3.5" />
+                      </span>
+                    ),
+                  },
+                  {
+                    value: "TRANSFER",
+                    label: "Pindah Saldo (Transfer)",
+                    icon: (
+                      <span className="w-7 h-7 rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+                        <ArrowLeftRight className="w-3.5 h-3.5" />
+                      </span>
+                    ),
+                  },
+                ]}
+              />
             </div>
 
             <div className="glass-card rounded-3xl overflow-hidden">
@@ -2399,7 +2669,7 @@ export default function App() {
 
         {/* ==================== TAB 4: EXPORT LAPORAN KEUANGAN ==================== */}
         {activeTab === "export" && (
-          <div className="glass-card rounded-3xl p-4 sm:p-7 space-y-5 sm:space-y-6">
+          <div key="tab-export" className="page-liquid-enter glass-card rounded-3xl p-4 sm:p-7 space-y-5 sm:space-y-6">
             <div>
               <h2 className="text-lg font-bold text-[#0B0E14] dark:text-[#F4F6FA]">
                 Export & Cetak Laporan Keuangan
@@ -2658,17 +2928,18 @@ export default function App() {
                 <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
                   {txType === "TRANSFER" ? "Dari Dompet Asal" : "Dompet"}
                 </label>
-                <select
+                <LiquidGlassSelect
                   value={txWalletId}
-                  onChange={(e) => setTxWalletId(e.target.value)}
-                  className="w-full px-4 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-                >
-                  {wallets.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name} ({formatRupiah(w.balance)})
-                    </option>
-                  ))}
-                </select>
+                  onChange={setTxWalletId}
+                  sheetTitle={txType === "TRANSFER" ? "Pilih Dompet Asal" : "Pilih Dompet"}
+                  options={wallets.map((w) => ({
+                    value: w.id,
+                    label: w.name,
+                    subtitle: formatRupiah(w.balance),
+                    badge: user.default_wallet_id === w.id ? "Utama" : undefined,
+                    icon: <WalletBrandBadge brand={resolveWalletBrand(w)} size="sm" />,
+                  }))}
+                />
               </div>
 
               {txType === "TRANSFER" ? (
@@ -2676,39 +2947,50 @@ export default function App() {
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
                     Ke Dompet Tujuan
                   </label>
-                  <select
+                  <LiquidGlassSelect
                     value={txTargetWalletId}
-                    onChange={(e) => setTxTargetWalletId(e.target.value)}
-                    className="w-full px-4 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-                  >
-                    <option value="">-- Pilih Dompet Tujuan --</option>
-                    {wallets
+                    onChange={setTxTargetWalletId}
+                    placeholder="Pilih dompet tujuan..."
+                    sheetTitle="Pilih Dompet Tujuan"
+                    options={wallets
                       .filter((w) => w.id !== txWalletId)
-                      .map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.name} ({formatRupiah(w.balance)})
-                        </option>
-                      ))}
-                  </select>
+                      .map((w) => ({
+                        value: w.id,
+                        label: w.name,
+                        subtitle: formatRupiah(w.balance),
+                        icon: <WalletBrandBadge brand={resolveWalletBrand(w)} size="sm" />,
+                      }))}
+                  />
                 </div>
               ) : (
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
                     Kategori
                   </label>
-                  <select
+                  <LiquidGlassSelect
                     value={txCategoryId}
-                    onChange={(e) => setTxCategoryId(e.target.value)}
-                    className="w-full px-4 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-                  >
-                    {categories
+                    onChange={setTxCategoryId}
+                    placeholder="Pilih kategori..."
+                    sheetTitle="Pilih Kategori"
+                    options={categories
                       .filter((c) => c.kind === txType)
-                      .map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                  </select>
+                      .map((c) => ({
+                        value: c.id,
+                        label: c.name,
+                        subtitle: c.kind === "INCOME" ? "Pemasukan" : "Pengeluaran",
+                        icon: (
+                          <span
+                            className="w-7 h-7 rounded-xl flex items-center justify-center shrink-0 border border-white/25"
+                            style={{ backgroundColor: `${c.color}28` }}
+                          >
+                            <span
+                              className="w-3 h-3 rounded-full"
+                              style={{ backgroundColor: c.color }}
+                            />
+                          </span>
+                        ),
+                      }))}
+                  />
                 </div>
               )}
 
@@ -2722,18 +3004,17 @@ export default function App() {
                     placeholder="Tulis keterangan..."
                     value={txDesc}
                     onChange={(e) => setTxDesc(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                    className="w-full px-3.5 py-2.5 rounded-2xl min-h-[46px] glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
                     Tanggal
                   </label>
-                  <input
-                    type="date"
+                  <LiquidGlassDatePicker
                     value={txDate}
-                    onChange={(e) => setTxDate(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
+                    onChange={setTxDate}
+                    sheetTitle="Pilih Tanggal Transaksi"
                   />
                 </div>
               </div>
@@ -2891,15 +3172,44 @@ export default function App() {
                   <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
                     Jenis Dompet
                   </label>
-                  <select
+                  <LiquidGlassSelect
                     value={newWalletType}
-                    onChange={(e) => setNewWalletType(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-                  >
-                    <option value="CASH">Tunai (CASH)</option>
-                    <option value="BANK">Rekening Bank (BANK)</option>
-                    <option value="EWALLET">E-Wallet (EWALLET)</option>
-                  </select>
+                    onChange={setNewWalletType}
+                    sheetTitle="Pilih Jenis Dompet"
+                    searchable={false}
+                    options={[
+                      {
+                        value: "CASH",
+                        label: "Tunai",
+                        subtitle: "Uang fisik / dompet harian",
+                        icon: (
+                          <span className="w-7 h-7 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                            <WalletIcon className="w-3.5 h-3.5" />
+                          </span>
+                        ),
+                      },
+                      {
+                        value: "BANK",
+                        label: "Rekening Bank",
+                        subtitle: "BCA, BSI, BRI, Mandiri, Jago, dll.",
+                        icon: (
+                          <span className="w-7 h-7 rounded-xl bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center">
+                            <ShieldCheck className="w-3.5 h-3.5" />
+                          </span>
+                        ),
+                      },
+                      {
+                        value: "EWALLET",
+                        label: "E-Wallet",
+                        subtitle: "DANA, OVO, GoPay, ShopeePay, dll.",
+                        icon: (
+                          <span className="w-7 h-7 rounded-xl bg-violet-500/15 text-violet-600 dark:text-violet-400 flex items-center justify-center">
+                            <Smartphone className="w-3.5 h-3.5" />
+                          </span>
+                        ),
+                      },
+                    ]}
+                  />
                 </div>
               </div>
 
@@ -2977,16 +3287,34 @@ export default function App() {
                   onChange={(e) => setNewCatName(e.target.value)}
                   className="sm:col-span-2 px-3.5 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
                 />
-                <select
+                <LiquidGlassSelect
                   value={newCatKind}
-                  onChange={(e) =>
-                    setNewCatKind(e.target.value as "EXPENSE" | "INCOME")
-                  }
-                  className="px-3 py-2.5 rounded-2xl glass-inset text-[#0B0E14] dark:text-[#F4F6FA] text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-                >
-                  <option value="EXPENSE">Pengeluaran</option>
-                  <option value="INCOME">Pemasukan</option>
-                </select>
+                  onChange={(val) => setNewCatKind(val as "EXPENSE" | "INCOME")}
+                  sheetTitle="Jenis Kategori"
+                  searchable={false}
+                  compact
+                  className="min-h-[44px] rounded-2xl"
+                  options={[
+                    {
+                      value: "EXPENSE",
+                      label: "Pengeluaran",
+                      icon: (
+                        <span className="w-6 h-6 rounded-lg bg-rose-500/15 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                          <ArrowUpRight className="w-3.5 h-3.5" />
+                        </span>
+                      ),
+                    },
+                    {
+                      value: "INCOME",
+                      label: "Pemasukan",
+                      icon: (
+                        <span className="w-6 h-6 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                          <ArrowDownLeft className="w-3.5 h-3.5" />
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3193,17 +3521,18 @@ export default function App() {
                 <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
                   Dompet Utama (Default WA)
                 </label>
-                <select
+                <LiquidGlassSelect
                   value={profileDefaultWallet}
-                  onChange={(e) => setProfileDefaultWallet(e.target.value)}
-                  className="w-full px-4 py-2.5 rounded-2xl glass-inset text-base sm:text-sm text-[#0B0E14] dark:text-[#F4F6FA] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:focus-visible:ring-blue-500"
-                >
-                  {wallets.map((w) => (
-                    <option key={w.id} value={w.id}>
-                      {w.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setProfileDefaultWallet}
+                  sheetTitle="Pilih Dompet Utama (Default WA)"
+                  options={wallets.map((w) => ({
+                    value: w.id,
+                    label: w.name,
+                    subtitle: formatRupiah(w.balance),
+                    badge: profileDefaultWallet === w.id ? "Default" : undefined,
+                    icon: <WalletBrandBadge brand={resolveWalletBrand(w)} size="sm" />,
+                  }))}
+                />
               </div>
 
               {/* Pemilih 3 Tema Tampilan (Langsung aktif & jalan offline) */}
@@ -3445,12 +3774,15 @@ export default function App() {
         </div>
       )}
 
+      {/* ==================== MODAL PEMBARUAN WAJIB LIQUID GLASS ==================== */}
+      {renderMandatoryUpdateModal()}
+
       {/* Notifikasi Toast Ringan */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="modal-enter fixed bottom-24 md:bottom-6 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl glass-modal text-sm font-semibold text-[#111318] dark:text-blue-300 flex items-center gap-2 whitespace-nowrap"
+          className="modal-enter fixed bottom-24 md:bottom-6 left-1/2 -translate-x-1/2 z-[130] px-4 py-2.5 rounded-2xl glass-modal text-sm font-semibold text-[#111318] dark:text-blue-300 flex items-center gap-2 whitespace-nowrap"
         >
           <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           <span>{toast}</span>

@@ -13,7 +13,10 @@ use crate::{
     auth::normalize_phone,
     build_router,
     config::AppConfig,
-    reports::{compare_semver, compute_savings_rate, escape_csv_cell, is_newer_version},
+    reports::{
+        compare_semver, compute_savings_rate, escape_csv_cell, format_apk_size_mb,
+        is_newer_version, parse_release_highlights,
+    },
     security::{ct_eq, RateLimiter},
     AppState,
 };
@@ -853,4 +856,32 @@ async fn affirmative_without_pending_draft_does_not_return_confirm_error() {
         "should not hijack conversational Ya when no pending draft exists, got: {}",
         reply
     );
+}
+
+#[test]
+fn version_metadata_helpers_format_size_and_parse_highlights() {
+    assert_eq!(format_apk_size_mb(6_340_000), "6.0 MB");
+    assert_eq!(format_apk_size_mb(50_000), "< 0.1 MB");
+    assert_eq!(format_apk_size_mb(6_815_744), "6.5 MB");
+
+    let notes = "## SiWowok v1.0.9\n- AI Wowok paham **BSI**, `yas`, dan anti-duplikasi\n* Ultra Hyper Liquid Glass UI\n• Notifikasi pembaruan wajib\n- Item keempat\n- Item kelima";
+    let parsed = parse_release_highlights(notes);
+    assert_eq!(parsed.len(), 4);
+    assert_eq!(parsed[0], "AI Wowok paham BSI, yas, dan anti-duplikasi");
+    assert_eq!(parsed[1], "Ultra Hyper Liquid Glass UI");
+    assert_eq!(parsed[2], "Notifikasi pembaruan wajib");
+
+    let fallback = parse_release_highlights("");
+    assert!(!fallback.is_empty());
+}
+
+#[tokio::test]
+async fn app_version_endpoint_accepts_fresh_1_and_true() {
+    let app = setup_test_app().await;
+    for uri in ["/api/app/version?fresh=1", "/api/app/version?fresh=true", "/api/app/version"] {
+        let (st, body) = send_json(&app, Method::GET, uri, None, None).await;
+        assert_eq!(st, StatusCode::OK, "uri {} returned {}", uri, st);
+        assert_eq!(body["ok"], true);
+        assert!(body["highlights"].is_array());
+    }
 }

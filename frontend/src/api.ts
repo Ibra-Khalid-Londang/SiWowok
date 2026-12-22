@@ -488,7 +488,7 @@ export async function uploadReceiptToWowok(file: File, caption: string) {
   });
 }
 
-export const APP_VERSION = "1.0.8";
+export const APP_VERSION = "1.0.9";
 
 export interface AppVersionInfo {
   ok: boolean;
@@ -497,6 +497,11 @@ export interface AppVersionInfo {
   release_url: string;
   apk_url: string | null;
   apk_name: string | null;
+  apk_size_bytes: number | null;
+  apk_size_label: string | null;
+  release_notes: string | null;
+  highlights: string[];
+  mandatory: boolean;
   published_at: string | null;
   cached: boolean;
 }
@@ -521,9 +526,12 @@ export function isNewerSemver(current: string, latest: string): boolean {
   return false;
 }
 
-export async function fetchLatestAppVersion(): Promise<AppVersionInfo | null> {
+export async function fetchLatestAppVersion(
+  forceFresh = false
+): Promise<AppVersionInfo | null> {
   try {
-    const resp = await fetch(`${API_BASE}/api/app/version`, {
+    const qs = forceFresh ? "?fresh=true" : "";
+    const resp = await fetch(`${API_BASE}/api/app/version${qs}`, {
       cache: "no-store",
     });
     if (!resp.ok) return null;
