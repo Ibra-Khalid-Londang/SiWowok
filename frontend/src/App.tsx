@@ -3834,13 +3834,26 @@ export default function App() {
                   onPointerDown={triggerGlassRipple}
                   onClick={handleManualUpdateCheck}
                   disabled={checkingUpdate || !isOnline}
-                  className="glass-press glass-tile w-full py-2.5 px-3.5 rounded-2xl text-xs font-semibold flex items-center justify-between cursor-pointer disabled:opacity-50"
+                  className="glass-press glass-tile w-full py-2.5 px-3.5 rounded-2xl text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer disabled:opacity-50"
                 >
-                  <span className="flex items-center gap-2">
-                    <RefreshCw className={`w-3.5 h-3.5 text-blue-500 ${checkingUpdate ? "animate-spin" : ""}`} />
-                    Cek Pembaruan (v{APP_VERSION})
+                  <span className="flex items-center gap-2 min-w-0">
+                    <RefreshCw className={`w-3.5 h-3.5 text-blue-500 shrink-0 ${checkingUpdate ? "animate-spin" : ""}`} />
+                    <span className="truncate">Cek Pembaruan (v{APP_VERSION})</span>
                   </span>
-                  <ChevronRight className="w-4 h-4 opacity-50" />
+                  <span className="flex items-center gap-1.5 shrink-0">
+                    {isNativeAndroid() && (
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                          supportsInAppUpdate()
+                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
+                            : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
+                        }`}
+                      >
+                        {supportsInAppUpdate() ? "In-App Native Aktif" : "Mode Browser"}
+                      </span>
+                    )}
+                    <ChevronRight className="w-4 h-4 opacity-50" />
+                  </span>
                 </button>
                 {availableUpdate && (
                   <div className="p-3 rounded-2xl glass-inset border border-blue-500/30 space-y-2">
