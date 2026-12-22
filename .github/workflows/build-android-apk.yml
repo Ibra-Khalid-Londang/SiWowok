@@ -126,7 +126,17 @@ jobs:
           nsc_path.write_text(nsc_content, encoding="utf-8")
           print("Wrote:", nsc_path)
 
-          # 2. Unconditionally patch AndroidManifest.xml (replacing ${usesCleartextTraffic} placeholder!)
+          # 1b. Create res/xml/update_file_paths.xml for dedicated in-app APK updater FileProvider
+          ufp_path = xml_dir / "update_file_paths.xml"
+          ufp_content = """<?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="siwowok_updates" path="updates/" />
+          </paths>
+          """
+          ufp_path.write_text(ufp_content, encoding="utf-8")
+          print("Wrote:", ufp_path)
+
+          # 2. Unconditionally patch AndroidManifest.xml (cleartext + REQUEST_INSTALL_PACKAGES + UpdateFileProvider)
           manifest = Path("frontend/src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           text = manifest.read_text(encoding="utf-8")
 
@@ -156,9 +166,32 @@ jobs:
                   1,
               )
 
+          if "android.permission.REQUEST_INSTALL_PACKAGES" not in text:
+              text = text.replace(
+                  "<application",
+                  '<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application',
+                  1,
+              )
+
+          if "UpdateFileProvider" not in text:
+              provider_xml = (
+                  '\n        <provider\n'
+                  '            android:name=".UpdateFileProvider"\n'
+                  '            android:authorities="${applicationId}.updateprovider"\n'
+                  '            android:exported="false"\n'
+                  '            android:grantUriPermissions="true">\n'
+                  '            <meta-data\n'
+                  '                android:name="android.support.FILE_PROVIDER_PATHS"\n'
+                  '                android:resource="@xml/update_file_paths" />\n'
+                  '        </provider>\n    </application>'
+              )
+              text = text.replace("</application>", provider_xml, 1)
+
           manifest.write_text(text, encoding="utf-8")
           assert 'android:usesCleartextTraffic="true"' in text, "Missing usesCleartextTraffic=true in AndroidManifest.xml!"
           assert 'android:networkSecurityConfig="@xml/network_security_config"' in text, "Missing networkSecurityConfig in AndroidManifest.xml!"
+          assert 'android.permission.REQUEST_INSTALL_PACKAGES' in text, "Missing REQUEST_INSTALL_PACKAGES in AndroidManifest.xml!"
+          assert 'UpdateFileProvider' in text, "Missing UpdateFileProvider in AndroidManifest.xml!"
           print("=== Patched AndroidManifest.xml ===")
           print(text)
 
@@ -193,32 +226,275 @@ jobs:
           rel_parts = main_act.relative_to("frontend/src-tauri/gen/android/app/src/main/java").parent.parts
           pkg_name = ".".join(rel_parts)
 
+          # Dedicated FileProvider subclass to avoid authority collision with Tauri's FileProvider
+          provider_path = main_act.parent / "UpdateFileProvider.kt"
+          provider_src = textwrap.dedent(f"""\
+              package {pkg_name}
+
+              import androidx.core.content.FileProvider
+
+              class UpdateFileProvider : FileProvider()
+          """)
+          provider_path.write_text(provider_src, encoding="utf-8")
+          print(f"=== Created {provider_path} ===")
+
           kotlin_src = textwrap.dedent(f"""\
               package {pkg_name}
 
               import android.content.Intent
               import android.net.Uri
+              import android.os.Build
               import android.os.Bundle
               import android.os.Handler
               import android.os.Looper
+              import android.provider.Settings
               import android.view.View
               import android.view.ViewGroup
               import android.webkit.JavascriptInterface
               import android.webkit.WebView
               import androidx.activity.enableEdgeToEdge
+              import androidx.core.content.FileProvider
               import androidx.core.view.ViewCompat
               import androidx.core.view.WindowInsetsCompat
+              import org.json.JSONObject
+              import java.io.File
+              import java.io.FileInputStream
+              import java.io.FileOutputStream
+              import java.net.HttpURLConnection
+              import java.net.URL
+              import java.util.concurrent.atomic.AtomicBoolean
 
               class MainActivity : TauriActivity() {{
                   private var topInsetDp: Int = 0
                   private var bottomInsetDp: Int = 0
                   private var bridgeAttached: Boolean = false
+                  private val isDownloading = AtomicBoolean(false)
+                  private var pendingInstallFile: File? = null
+
+                  companion object {{
+                      private const val ALLOWED_START_PREFIX = "https://github.com/Ibra-Khalid-Londang/SiWowok/"
+                      private val ALLOWED_HOSTS = setOf(
+                          "github.com",
+                          "objects.githubusercontent.com",
+                          "release-assets.githubusercontent.com",
+                          "github-releases.githubusercontent.com"
+                      )
+                      private const val MAX_APK_BYTES = 50L * 1024L * 1024L
+                      private const val MIN_APK_BYTES = 100L * 1024L
+                      private const val MAX_REDIRECTS = 5
+                  }}
+
+                  private fun emitUpdateEvent(
+                      state: String,
+                      percent: Int = 0,
+                      downloadedBytes: Long = 0L,
+                      totalBytes: Long = 0L,
+                      message: String = ""
+                  ) {{
+                      val payload = JSONObject()
+                      payload.put("state", state)
+                      payload.put("percent", percent)
+                      payload.put("downloadedBytes", downloadedBytes)
+                      payload.put("totalBytes", totalBytes)
+                      payload.put("message", message)
+                      val js = "window.__siwowokUpdateEvent && window.__siwowokUpdateEvent(" + payload.toString() + ");"
+                      runOnUiThread {{
+                          val wv = findWebView(findViewById(android.R.id.content))
+                          wv?.evaluateJavascript(js, null)
+                      }}
+                  }}
+
+                  private fun launchApkInstaller(apkFile: File) {{
+                      if (!apkFile.exists() || apkFile.length() < MIN_APK_BYTES) {{
+                          emitUpdateEvent("error", message = "File pembaruan tidak valid atau belum lengkap.")
+                          return
+                      }}
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {{
+                          pendingInstallFile = apkFile
+                          emitUpdateEvent(
+                              "permission_required",
+                              percent = 100,
+                              downloadedBytes = apkFile.length(),
+                              totalBytes = apkFile.length(),
+                              message = "Aktifkan izin 'Izinkan dari sumber ini' sekali saja, lalu kembali ke SiWowok."
+                          )
+                          try {{
+                              val permIntent = Intent(
+                                  Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                  Uri.parse("package:" + packageName)
+                              )
+                              permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              startActivity(permIntent)
+                          }} catch (_: Exception) {{
+                              emitUpdateEvent("error", message = "Gagal membuka pengaturan izin pasang aplikasi.")
+                          }}
+                          return
+                      }}
+
+                      pendingInstallFile = null
+                      emitUpdateEvent(
+                          "installing",
+                          percent = 100,
+                          downloadedBytes = apkFile.length(),
+                          totalBytes = apkFile.length(),
+                          message = "Membuka pemasang pembaruan Android..."
+                      )
+                      try {{
+                          val authority = packageName + ".updateprovider"
+                          val apkUri = FileProvider.getUriForFile(this, authority, apkFile)
+                          val installIntent = Intent(Intent.ACTION_VIEW)
+                          installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive")
+                          installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                          startActivity(installIntent)
+                      }} catch (e: Exception) {{
+                          emitUpdateEvent("error", message = "Gagal membuka installer: " + (e.message ?: "error"))
+                      }}
+                  }}
+
+                  private fun isAllowedDownloadUrl(rawUrl: String): Boolean {{
+                      return try {{
+                          val parsed = URL(rawUrl)
+                          parsed.protocol.equals("https", ignoreCase = true) &&
+                              ALLOWED_HOSTS.contains(parsed.host.lowercase())
+                      }} catch (_: Exception) {{
+                          false
+                      }}
+                  }}
+
+                  private fun hasZipMagic(file: File): Boolean {{
+                      return try {{
+                          FileInputStream(file).use {{ fis ->
+                              val hdr = ByteArray(4)
+                              fis.read(hdr) == 4 &&
+                                  hdr[0] == 0x50.toByte() &&
+                                  hdr[1] == 0x4B.toByte() &&
+                                  hdr[2] == 0x03.toByte() &&
+                                  hdr[3] == 0x04.toByte()
+                          }}
+                      }} catch (_: Exception) {{
+                          false
+                      }}
+                  }}
+
+                  private fun downloadAndInstallApk(startUrl: String) {{
+                      if (!isDownloading.compareAndSet(false, true)) {{
+                          return
+                      }}
+                      Thread {{
+                          var conn: HttpURLConnection? = null
+                          val updatesDir = File(cacheDir, "updates")
+                          updatesDir.mkdirs()
+                          val tmpFile = File(updatesDir, "siwowok-update.apk.tmp")
+                          val finalFile = File(updatesDir, "siwowok-update.apk")
+                          try {{
+                              emitUpdateEvent("downloading", percent = 0, message = "Menghubungkan ke server rilis...")
+                              var currentUrl = startUrl
+                              var redirectCount = 0
+                              var responseCode: Int
+
+                              while (true) {{
+                                  if (!isAllowedDownloadUrl(currentUrl)) {{
+                                      throw SecurityException("Domain unduhan tidak diizinkan.")
+                                  }}
+                                  conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {{
+                                      instanceFollowRedirects = false
+                                      connectTimeout = 12000
+                                      readTimeout = 20000
+                                      setRequestProperty("User-Agent", "SiWowok-Android-Updater/1.0")
+                                  }}
+                                  responseCode = conn.responseCode
+                                  if (responseCode in 301..303 || responseCode == 307 || responseCode == 308) {{
+                                      redirectCount++
+                                      if (redirectCount > MAX_REDIRECTS) {{
+                                          throw IllegalStateException("Terlalu banyak pengalihan URL.")
+                                      }}
+                                      val nextLoc = conn.getHeaderField("Location")
+                                          ?: throw IllegalStateException("Header redirect kosong.")
+                                      val resolved = URL(URL(currentUrl), nextLoc).toString()
+                                      conn.disconnect()
+                                      currentUrl = resolved
+                                      continue
+                                  }}
+                                  break
+                              }}
+
+                              if (responseCode !in 200..299) {{
+                                  throw IllegalStateException("Server mengembalikan status HTTP " + responseCode)
+                              }}
+
+                              val activeConn = conn ?: throw IllegalStateException("Koneksi gagal.")
+                              val totalBytes = activeConn.contentLengthLong
+                              if (totalBytes > MAX_APK_BYTES) {{
+                                  throw IllegalStateException("Ukuran file pembaruan melebihi batas aman.")
+                              }}
+
+                              if (tmpFile.exists()) tmpFile.delete()
+                              var downloaded = 0L
+                              var lastReportTime = 0L
+                              var lastReportPct = -1
+
+                              activeConn.inputStream.use {{ input ->
+                                  FileOutputStream(tmpFile).use {{ output ->
+                                      val buf = ByteArray(16 * 1024)
+                                      while (true) {{
+                                          val read = input.read(buf)
+                                          if (read <= 0) break
+                                          downloaded += read
+                                          if (downloaded > MAX_APK_BYTES) {{
+                                              throw IllegalStateException("File pembaruan melebihi 50 MB.")
+                                          }}
+                                          output.write(buf, 0, read)
+                                          val pct = if (totalBytes > 0L) {{
+                                              ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
+                                          }} else {{
+                                              0
+                                          }}
+                                          val now = System.currentTimeMillis()
+                                          if (pct != lastReportPct && (now - lastReportTime >= 120L || pct >= 99)) {{
+                                              lastReportTime = now
+                                              lastReportPct = pct
+                                              emitUpdateEvent(
+                                                  "downloading",
+                                                  percent = pct,
+                                                  downloadedBytes = downloaded,
+                                                  totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                                                  message = "Mengunduh pembaruan di dalam aplikasi..."
+                                              )
+                                          }}
+                                      }}
+                                      output.flush()
+                                  }}
+                              }}
+
+                              if (downloaded < MIN_APK_BYTES || !hasZipMagic(tmpFile)) {{
+                                  tmpFile.delete()
+                                  throw IllegalStateException("File APK rusak atau tidak valid.")
+                              }}
+
+                              if (finalFile.exists()) finalFile.delete()
+                              if (!tmpFile.renameTo(finalFile)) {{
+                                  tmpFile.copyTo(finalFile, overwrite = true)
+                                  tmpFile.delete()
+                              }}
+
+                              runOnUiThread {{
+                                  launchApkInstaller(finalFile)
+                              }}
+                          }} catch (e: Exception) {{
+                              try {{ tmpFile.delete() }} catch (_: Exception) {{}}
+                              emitUpdateEvent("error", message = "Gagal mengunduh pembaruan: " + (e.message ?: "cek koneksi"))
+                          }} finally {{
+                              try {{ conn?.disconnect() }} catch (_: Exception) {{}}
+                              isDownloading.set(false)
+                          }}
+                      }}.start()
+                  }}
 
                   inner class NativeBridge {{
                       @JavascriptInterface
                       fun openExternalUrl(url: String) {{
                           val clean = url.trim()
-                          if (!clean.startsWith("https://github.com/Ibra-Khalid-Londang/SiWowok/")) return
+                          if (!clean.startsWith(ALLOWED_START_PREFIX)) return
                           runOnUiThread {{
                               try {{
                                   val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))
@@ -227,6 +503,19 @@ jobs:
                               }} catch (_: Exception) {{
                               }}
                           }}
+                      }}
+
+                      @JavascriptInterface
+                      fun supportsInAppUpdate(): Boolean = true
+
+                      @JavascriptInterface
+                      fun startInAppUpdate(url: String) {{
+                          val clean = url.trim()
+                          if (!clean.startsWith(ALLOWED_START_PREFIX)) {{
+                              emitUpdateEvent("error", message = "URL pembaruan tidak resmi.")
+                              return
+                          }}
+                          downloadAndInstallApk(clean)
                       }}
                   }}
 
@@ -274,6 +563,14 @@ jobs:
                       val handler = Handler(Looper.getMainLooper())
                       handler.postDelayed({{ pushSafeAreaInsets() }}, 400L)
                       handler.postDelayed({{ pushSafeAreaInsets() }}, 1200L)
+                  }}
+
+                  override fun onResume() {{
+                      super.onResume()
+                      val file = pendingInstallFile
+                      if (file != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {{
+                          launchApkInstaller(file)
+                      }}
                   }}
               }}
           """)
@@ -334,7 +631,7 @@ jobs:
 
           echo "=== Verifying compiled AndroidManifest.xml via aapt2 ==="
           XMLTREE=$(aapt2 dump xmltree "$OUT_APK" --file AndroidManifest.xml)
-          echo "$XMLTREE" | grep -E "usesCleartextTraffic|networkSecurityConfig|INTERNET" || true
+          echo "$XMLTREE" | grep -E "usesCleartextTraffic|networkSecurityConfig|INTERNET|REQUEST_INSTALL_PACKAGES|UpdateFileProvider" || true
           echo "$XMLTREE" | grep -qE 'usesCleartextTraffic.*(0xffffffff|true)' || {
             echo "ERROR: Compiled APK does NOT have usesCleartextTraffic=true!"
             exit 1
@@ -343,7 +640,15 @@ jobs:
             echo "ERROR: Compiled APK does NOT have networkSecurityConfig!"
             exit 1
           }
-          echo "Verified: usesCleartextTraffic=true and networkSecurityConfig present in compiled APK."
+          echo "$XMLTREE" | grep -q 'REQUEST_INSTALL_PACKAGES' || {
+            echo "ERROR: Compiled APK does NOT have REQUEST_INSTALL_PACKAGES!"
+            exit 1
+          }
+          echo "$XMLTREE" | grep -q 'UpdateFileProvider' || {
+            echo "ERROR: Compiled APK does NOT have UpdateFileProvider!"
+            exit 1
+          }
+          echo "Verified: cleartext HTTP, networkSecurityConfig, REQUEST_INSTALL_PACKAGES, and UpdateFileProvider present in compiled APK."
 
           rm -f aligned.apk release.keystore
 
@@ -366,11 +671,11 @@ jobs:
           body: |
             Rilis resmi **SiWowok ${{ github.ref_name }}** — Asisten Dompet & Keuangan Pintar (Web, WhatsApp AI & Android APK).
 
-            ### Unduhan Android
-            - **`${{ env.SIGNED_APK }}`** — APK ARM64 (*signed*), siap dipasang langsung di HP Android modern.
+            ### Pembaruan Utama
+            - **In-App Native Self-Updater** — unduh & pasang pembaruan langsung di dalam aplikasi (progress bar live + popup *Update* native Android tanpa buka Chrome).
+            - **AI Wowok lebih pintar** — paham konfirmasi santai (`ya`/`yas`/`yaa`/`sip`/`udah cukup`), Bank BSI & seluruh bank/e-wallet Indonesia, anti-duplikasi koreksi draft, dan menguasai semua fitur aplikasi SiWowok.
+            - **Ultra Hyper Liquid Glass UI + Picker modern** — semua dropdown & tanggal memakai bottom sheet kaca dengan ikon bank/e-wallet asli.
 
-            ### Catatan
-            - Terhubung ke backend cloud SiWowok (`http://48.193.41.5`).
-            - Mendukung mode *offline-first* (IndexedDB) & sinkronisasi otomatis saat kembali online.
-            - 3 pilihan tema (*Crystal Glass*, *Clean Minimal*, *Velvet Violet*) — masing-masing Terang & Gelap.
+            ### Unduhan Android
+            - **`${{ env.SIGNED_APK }}`** — APK ARM64 (*signed*), ringan & aman, siap memperbarui versi sebelumnya tanpa hapus data.
           files: ${{ env.SIGNED_APK }}
