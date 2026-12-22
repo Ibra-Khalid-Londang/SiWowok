@@ -662,9 +662,9 @@ jobs:
             exit 1
           }
           echo "Verified: cleartext HTTP, networkSecurityConfig, REQUEST_INSTALL_PACKAGES, and UpdateFileProvider present in compiled APK."
-          python3 - <<'PY'
-          import zipfile
-          with zipfile.ZipFile("$OUT_APK", "r") as zf:
+          OUT_APK="$OUT_APK" python3 - <<'PY'
+          import os, zipfile
+          with zipfile.ZipFile(os.environ["OUT_APK"], "r") as zf:
               dex_blobs = b"".join(zf.read(n) for n in zf.namelist() if n.endswith(".dex"))
           for marker in (b"SiWowokNative", b"startInAppUpdate", b"supportsInAppUpdate", b"onWebViewCreate"):
               assert marker in dex_blobs, f"Missing {marker!r} in compiled APK classes.dex!"
