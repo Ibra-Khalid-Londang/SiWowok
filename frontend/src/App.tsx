@@ -197,13 +197,54 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+interface InAppUpdateProgress {
+  state: "idle" | "downloading" | "permission_required" | "installing" | "error";
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+}
+
+interface SiWowokNativeBridge {
+  openExternalUrl?: (target: string) => void;
+  supportsInAppUpdate?: () => boolean;
+  startInAppUpdate?: (target: string) => void;
+}
+
+function getSiWowokNative(): SiWowokNativeBridge | undefined {
+  return (window as unknown as { SiWowokNative?: SiWowokNativeBridge })
+    .SiWowokNative;
+}
+
 function isNativeAndroid(): boolean {
-  const native = (
-    window as unknown as {
-      SiWowokNative?: { openExternalUrl?: (target: string) => void };
-    }
-  ).SiWowokNative;
-  return Boolean(native?.openExternalUrl);
+  return Boolean(getSiWowokNative()?.openExternalUrl);
+}
+
+function supportsInAppUpdate(): boolean {
+  const native = getSiWowokNative();
+  try {
+    return Boolean(
+      native?.startInAppUpdate &&
+        (native.supportsInAppUpdate ? native.supportsInAppUpdate() : true)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function formatBytesMb(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0.0 MB";
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function startNativeInAppUpdate(url: string): boolean {
+  const safeUrl = sanitizeReleaseUrl(url);
+  const native = getSiWowokNative();
+  if (native?.startInAppUpdate) {
+    native.startInAppUpdate(safeUrl);
+    return true;
+  }
+  return false;
 }
 
 async function forceReloadWebApp() {
@@ -403,8 +444,35 @@ export default function App() {
   const [availableUpdate, setAvailableUpdate] = useState<AppVersionInfo | null>(null);
   const [updateDismissed, setUpdateDismissed] = useState<boolean>(false);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [inAppUpdate, setInAppUpdate] = useState<InAppUpdateProgress>({
+    state: "idle",
+    percent: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    message: "",
+  });
   const lastUpdateCheckAtRef = useRef<number>(0);
   const notifiedVersionRef = useRef<string | null>(null);
+
+  // Terima event progres unduhan & instalasi APK native dari MainActivity.kt
+  useEffect(() => {
+    const win = window as unknown as {
+      __siwowokUpdateEvent?: (payload: Partial<InAppUpdateProgress>) => void;
+    };
+    win.__siwowokUpdateEvent = (payload) => {
+      if (!payload || !payload.state) return;
+      setInAppUpdate({
+        state: payload.state,
+        percent: Math.max(0, Math.min(100, Number(payload.percent ?? 0))),
+        downloadedBytes: Number(payload.downloadedBytes ?? 0),
+        totalBytes: Number(payload.totalBytes ?? 0),
+        message: String(payload.message ?? ""),
+      });
+    };
+    return () => {
+      delete win.__siwowokUpdateEvent;
+    };
+  }, []);
 
   // Data Lokal (IndexedDB - bekerja 100% saat Offline!)
   const [wallets, setWallets] = useState<Wallet[]>([]);
@@ -1243,11 +1311,30 @@ export default function App() {
     }
   };
 
+  const triggerAndroidUpdate = useCallback((info: AppVersionInfo) => {
+    const targetUrl = info.apk_url || info.release_url;
+    if (supportsInAppUpdate() && info.apk_url) {
+      setInAppUpdate({
+        state: "downloading",
+        percent: 0,
+        downloadedBytes: 0,
+        totalBytes: info.apk_size_bytes || 0,
+        message: "Menghubungkan ke server rilis...",
+      });
+      const started = startNativeInAppUpdate(targetUrl);
+      if (started) return;
+    }
+    openExternalUrl(targetUrl);
+  }, []);
+
   const renderMandatoryUpdateModal = () => {
     if (!availableUpdate || updateDismissed) return null;
     const sizeLabel = availableUpdate.apk_size_label || "~6 MB";
     const nativeMode = isNativeAndroid();
+    const inAppCapable = supportsInAppUpdate() && Boolean(availableUpdate.apk_url);
     const downloadUrl = availableUpdate.apk_url || availableUpdate.release_url;
+    const isBusyUpdating =
+      inAppUpdate.state === "downloading" || inAppUpdate.state === "installing";
     // Cegah soft-lock di web jika rilis baru di GitHub hanya berupa APK & bundle server belum naik
     const serverHasNewerWeb = isNewerSemver(
       APP_VERSION,
@@ -1343,18 +1430,99 @@ export default function App() {
             </span>
           </div>
 
+          {/* In-app update progress bar (live native Android self-updater) */}
+          {inAppUpdate.state !== "idle" && (
+            <div className="glass-inset rounded-2xl p-3.5 space-y-2 border border-blue-500/25">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-[#0B0E14] dark:text-white truncate">
+                  {inAppUpdate.state === "downloading"
+                    ? "Mengunduh di dalam aplikasi..."
+                    : inAppUpdate.state === "permission_required"
+                    ? "Butuh 1× izin pemasangan"
+                    : inAppUpdate.state === "installing"
+                    ? "Membuka pemasang Android..."
+                    : "Pembaruan gagal"}
+                </span>
+                {inAppUpdate.state === "downloading" && (
+                  <span className="font-extrabold text-blue-600 dark:text-blue-300 tabular-nums shrink-0">
+                    {inAppUpdate.percent}%
+                  </span>
+                )}
+              </div>
+
+              {(inAppUpdate.state === "downloading" ||
+                inAppUpdate.state === "installing" ||
+                inAppUpdate.state === "permission_required") && (
+                <div className="w-full h-2.5 rounded-full bg-slate-900/15 dark:bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-blue-500 via-indigo-400 to-cyan-400 transition-[width] duration-200"
+                    style={{
+                      width: `${
+                        inAppUpdate.state === "downloading"
+                          ? Math.max(4, inAppUpdate.percent)
+                          : 100
+                      }%`,
+                    }}
+                  />
+                </div>
+              )}
+
+              <div
+                className={`text-[11px] leading-snug tabular-nums ${
+                  inAppUpdate.state === "error"
+                    ? "text-rose-600 dark:text-rose-400 font-medium"
+                    : "text-slate-600 dark:text-slate-300"
+                }`}
+              >
+                {inAppUpdate.state === "downloading" && inAppUpdate.totalBytes > 0
+                  ? `${formatBytesMb(inAppUpdate.downloadedBytes)} / ${formatBytesMb(
+                      inAppUpdate.totalBytes
+                    )} • Otomatis pasang setelah selesai`
+                  : inAppUpdate.message}
+              </div>
+            </div>
+          )}
+
           {/* Primary CTAs */}
           <div className="space-y-2 pt-0.5">
             {nativeMode ? (
-              <button
-                type="button"
-                onPointerDown={triggerGlassRipple}
-                onClick={() => openExternalUrl(downloadUrl)}
-                className="glass-press glass-btn-primary w-full min-h-[48px] px-4 rounded-2xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <Download className="w-4 h-4" />
-                Perbarui Sekarang ({sizeLabel})
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={isBusyUpdating}
+                  onPointerDown={triggerGlassRipple}
+                  onClick={() => triggerAndroidUpdate(availableUpdate)}
+                  className="glass-press glass-btn-primary w-full min-h-[48px] px-4 rounded-2xl text-sm font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-65"
+                >
+                  {isBusyUpdating ? (
+                    <>
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                      {inAppUpdate.state === "downloading"
+                        ? `Mengunduh ${inAppUpdate.percent}%...`
+                        : "Membuka Pemasang..."}
+                    </>
+                  ) : (
+                    <>
+                      <Download className="w-4 h-4" />
+                      {inAppUpdate.state === "error"
+                        ? `Coba Lagi (${sizeLabel})`
+                        : inAppCapable
+                        ? `Perbarui Sekarang (${sizeLabel})`
+                        : `Unduh & Pasang (${sizeLabel})`}
+                    </>
+                  )}
+                </button>
+                {inAppUpdate.state === "error" && (
+                  <button
+                    type="button"
+                    onPointerDown={triggerGlassRipple}
+                    onClick={() => openExternalUrl(downloadUrl)}
+                    className="glass-press glass-btn w-full min-h-[40px] px-4 rounded-2xl text-xs font-semibold text-[#0B0E14] dark:text-slate-200 cursor-pointer"
+                  >
+                    Unduh lewat Browser (Cadangan)
+                  </button>
+                )}
+              </>
             ) : (
               <>
                 <button
@@ -3682,13 +3850,18 @@ export default function App() {
                     <button
                       type="button"
                       onPointerDown={triggerGlassRipple}
-                      onClick={() =>
-                        openExternalUrl(availableUpdate.apk_url || availableUpdate.release_url)
-                      }
+                      onClick={() => {
+                        setUpdateDismissed(false);
+                        if (isNativeAndroid()) {
+                          triggerAndroidUpdate(availableUpdate);
+                        } else {
+                          openExternalUrl(availableUpdate.apk_url || availableUpdate.release_url);
+                        }
+                      }}
                       className="glass-press glass-btn-primary w-full min-h-[40px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      Unduh & Pasang v{availableUpdate.latest_version}
+                      Perbarui ke v{availableUpdate.latest_version}
                     </button>
                   </div>
                 )}
