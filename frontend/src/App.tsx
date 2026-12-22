@@ -49,7 +49,9 @@ import {
   getSavedToken,
   getSavedUser,
   isNewerSemver,
+  isVersionAtLeast,
   requestOtp,
+  resolveApiUrl,
   saveSession,
   sendWowokChat,
   sendWowokConfirm,
@@ -198,7 +200,15 @@ function readFileAsDataUrl(file: File): Promise<string> {
 }
 
 interface InAppUpdateProgress {
-  state: "idle" | "downloading" | "permission_required" | "installing" | "error";
+  state:
+    | "idle"
+    | "downloading"
+    | "verifying"
+    | "extracting"
+    | "reloading"
+    | "permission_required"
+    | "installing"
+    | "error";
   percent: number;
   downloadedBytes: number;
   totalBytes: number;
@@ -209,6 +219,11 @@ interface SiWowokNativeBridge {
   openExternalUrl?: (target: string) => void;
   supportsInAppUpdate?: () => boolean;
   startInAppUpdate?: (target: string) => void;
+  supportsOtaUpdate?: () => boolean;
+  getNativeVersion?: () => string;
+  getActiveOtaVersion?: () => string;
+  confirmOtaLoaded?: () => void;
+  applyOtaUpdate?: (bundleUrl: string, expectedSha256: string, version: string) => void;
 }
 
 function getSiWowokNative(): SiWowokNativeBridge | undefined {
@@ -218,6 +233,39 @@ function getSiWowokNative(): SiWowokNativeBridge | undefined {
 
 function isNativeAndroid(): boolean {
   return Boolean(getSiWowokNative()?.openExternalUrl);
+}
+
+function supportsOtaUpdate(): boolean {
+  const native = getSiWowokNative();
+  try {
+    return Boolean(
+      native?.applyOtaUpdate &&
+        (native.supportsOtaUpdate ? native.supportsOtaUpdate() : true)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function getInstalledNativeVersion(): string {
+  const native = getSiWowokNative();
+  try {
+    const v = native?.getNativeVersion?.()?.trim();
+    if (v) return v;
+  } catch {
+    // Fallback ke APP_VERSION
+  }
+  return APP_VERSION;
+}
+
+function canUseOtaUpdate(info: AppVersionInfo): boolean {
+  const ota = info.ota;
+  if (!supportsOtaUpdate() || !ota || !ota.available) return false;
+  if (!ota.sha256 || !ota.bundle_url || !ota.version) return false;
+  if (!/^[0-9a-fA-F]{64}$/.test(ota.sha256)) return false;
+  if (!ota.bundle_url.startsWith("/api/app/ota/")) return false;
+  if (!isNewerSemver(APP_VERSION, ota.version)) return false;
+  return isVersionAtLeast(getInstalledNativeVersion(), ota.min_native_version);
 }
 
 function supportsInAppUpdate(): boolean {
@@ -232,8 +280,11 @@ function supportsInAppUpdate(): boolean {
   }
 }
 
-function formatBytesMb(bytes: number): string {
-  if (!bytes || bytes <= 0) return "0.0 MB";
+function formatBytesCompact(bytes: number): string {
+  if (!bytes || bytes <= 0) return "0 KB";
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
@@ -454,8 +505,13 @@ export default function App() {
   const lastUpdateCheckAtRef = useRef<number>(0);
   const notifiedVersionRef = useRef<string | null>(null);
 
-  // Terima event progres unduhan & instalasi APK native dari MainActivity.kt
+  // Terima event progres OTA & instalasi APK native dari MainActivity.kt
   useEffect(() => {
+    try {
+      getSiWowokNative()?.confirmOtaLoaded?.();
+    } catch {
+      // Abaikan jika bukan di shell Android OTA
+    }
     const win = window as unknown as {
       __siwowokUpdateEvent?: (payload: Partial<InAppUpdateProgress>) => void;
     };
@@ -583,18 +639,26 @@ export default function App() {
     lastUpdateCheckAtRef.current = now;
     const info = await fetchLatestAppVersion(forceFresh);
     if (!info) return;
-    if (isNewerSemver(APP_VERSION, info.latest_version)) {
+    const hasOta = canUseOtaUpdate(info);
+    const hasApk = isNewerSemver(APP_VERSION, info.latest_version);
+    if (hasOta || hasApk) {
       setAvailableUpdate(info);
+      const notifyVer = hasOta && info.ota ? info.ota.version : info.latest_version;
       if (
-        notifiedVersionRef.current !== info.latest_version &&
+        notifiedVersionRef.current !== notifyVer &&
         "Notification" in window &&
         Notification.permission === "granted"
       ) {
-        notifiedVersionRef.current = info.latest_version;
-        const sizeTxt = info.apk_size_label || "~6 MB";
+        notifiedVersionRef.current = notifyVer;
+        const sizeTxt =
+          hasOta && info.ota?.size_label
+            ? info.ota.size_label
+            : info.apk_size_label || "~6 MB";
         try {
-          new Notification(`Pembaruan SiWowok v${info.latest_version}`, {
-            body: `Wajib perbarui (${sizeTxt}) untuk fitur AI terbaru, Liquid Glass & perbaikan bug.`,
+          new Notification(`Pembaruan SiWowok v${notifyVer}`, {
+            body: hasOta
+              ? `Pembaruan instan (${sizeTxt}) siap dipasang di dalam aplikasi tanpa install ulang.`
+              : `Wajib perbarui (${sizeTxt}) untuk fitur AI terbaru, Liquid Glass & perbaikan bug.`,
             icon: "/icon-192.png",
           });
         } catch {
@@ -630,10 +694,17 @@ export default function App() {
         showToast("Gagal memeriksa pembaruan (cek koneksi internet)");
         return;
       }
-      if (isNewerSemver(APP_VERSION, info.latest_version)) {
+      const hasOta = canUseOtaUpdate(info);
+      const hasApk = isNewerSemver(APP_VERSION, info.latest_version);
+      if (hasOta || hasApk) {
+        const targetVer = hasOta && info.ota ? info.ota.version : info.latest_version;
         setAvailableUpdate(info);
         setUpdateDismissed(false);
-        showToast(`Pembaruan wajib SiWowok v${info.latest_version} tersedia!`);
+        showToast(
+          hasOta
+            ? `Pembaruan instan SiWowok v${targetVer} tersedia!`
+            : `Pembaruan wajib SiWowok v${targetVer} tersedia!`
+        );
       } else {
         setAvailableUpdate(null);
         showToast(`SiWowok sudah versi terbaru (v${APP_VERSION})`);
@@ -1312,6 +1383,35 @@ export default function App() {
   };
 
   const triggerAndroidUpdate = useCallback((info: AppVersionInfo) => {
+    if (canUseOtaUpdate(info) && info.ota) {
+      const native = getSiWowokNative();
+      if (native?.applyOtaUpdate) {
+        try {
+          const url = resolveApiUrl(info.ota.bundle_url);
+          setInAppUpdate({
+            state: "downloading",
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes: info.ota.size_bytes || 0,
+            message: "Mengunduh pembaruan instan...",
+          });
+          native.applyOtaUpdate(url, info.ota.sha256, info.ota.version);
+          return;
+        } catch (err) {
+          setInAppUpdate({
+            state: "error",
+            percent: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            message:
+              err instanceof Error
+                ? err.message
+                : "Gagal memulai pembaruan instan.",
+          });
+          return;
+        }
+      }
+    }
     const targetUrl = info.apk_url || info.release_url;
     if (supportsInAppUpdate() && info.apk_url) {
       setInAppUpdate({
@@ -1329,12 +1429,25 @@ export default function App() {
 
   const renderMandatoryUpdateModal = () => {
     if (!availableUpdate || updateDismissed) return null;
-    const sizeLabel = availableUpdate.apk_size_label || "~6 MB";
+    const otaCapable = canUseOtaUpdate(availableUpdate);
+    const targetVersion =
+      otaCapable && availableUpdate.ota
+        ? availableUpdate.ota.version
+        : availableUpdate.latest_version;
+    const sizeLabel =
+      otaCapable && availableUpdate.ota?.size_label
+        ? availableUpdate.ota.size_label
+        : availableUpdate.apk_size_label || "~6 MB";
     const nativeMode = isNativeAndroid();
-    const inAppCapable = supportsInAppUpdate() && Boolean(availableUpdate.apk_url);
+    const inAppCapable =
+      otaCapable || (supportsInAppUpdate() && Boolean(availableUpdate.apk_url));
     const downloadUrl = availableUpdate.apk_url || availableUpdate.release_url;
     const isBusyUpdating =
-      inAppUpdate.state === "downloading" || inAppUpdate.state === "installing";
+      inAppUpdate.state === "downloading" ||
+      inAppUpdate.state === "verifying" ||
+      inAppUpdate.state === "extracting" ||
+      inAppUpdate.state === "reloading" ||
+      inAppUpdate.state === "installing";
     // Cegah soft-lock di web jika rilis baru di GitHub hanya berupa APK & bundle server belum naik
     const serverHasNewerWeb = isNewerSemver(
       APP_VERSION,
@@ -1342,9 +1455,13 @@ export default function App() {
     );
     const isHardLocked =
       availableUpdate.mandatory && (nativeMode || serverHasNewerWeb);
+    const rawHighlights =
+      otaCapable && availableUpdate.ota && availableUpdate.ota.highlights.length > 0
+        ? availableUpdate.ota.highlights
+        : availableUpdate.highlights;
     const highlights =
-      availableUpdate.highlights && availableUpdate.highlights.length > 0
-        ? availableUpdate.highlights
+      rawHighlights && rawHighlights.length > 0
+        ? rawHighlights
         : [
             "Peningkatan kecerdasan AI Wowok & konteks aplikasi",
             "Tampilan Ultra Hyper Liquid Glass & animasi halus",
@@ -1382,7 +1499,9 @@ export default function App() {
 
             <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-500/15 dark:bg-blue-500/22 border border-blue-500/35 text-[11px] font-bold tracking-wide text-blue-700 dark:text-blue-200 uppercase">
               <Download className="w-3 h-3" />
-              Pembaruan Wajib • v{availableUpdate.latest_version}
+              {otaCapable
+                ? `Pembaruan Instan • v${targetVersion}`
+                : `Pembaruan Wajib • v${targetVersion}`}
             </div>
 
             <div className="space-y-1">
@@ -1390,11 +1509,12 @@ export default function App() {
                 id="mandatory-update-title"
                 className="text-lg font-extrabold text-[#0B0E14] dark:text-white leading-tight"
               >
-                Wajib Perbarui SiWowok
+                {otaCapable ? "Perbarui Instan SiWowok" : "Wajib Perbarui SiWowok"}
               </h2>
               <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                Ada beberapa peningkatan penting untuk performa AI, tampilan baru, dan
-                stabilitas aplikasi agar pengalamanmu makin lancar.
+                {otaCapable
+                  ? "Pembaruan ringan langsung terpasang di dalam aplikasi dalam hitungan detik tanpa perlu install ulang APK."
+                  : "Ada beberapa peningkatan penting untuk performa AI, tampilan baru, dan stabilitas aplikasi agar pengalamanmu makin lancar."}
               </p>
             </div>
           </div>
@@ -1402,7 +1522,7 @@ export default function App() {
           {/* Highlights list */}
           <div className="glass-inset rounded-2xl p-3.5 space-y-2">
             <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-              Yang Baru di v{availableUpdate.latest_version}
+              Yang Baru di v{targetVersion}
             </div>
             <ul className="space-y-1.5">
               {highlights.slice(0, 4).map((item, idx) => (
@@ -1422,37 +1542,44 @@ export default function App() {
             <span className="text-slate-600 dark:text-slate-300 tabular-nums">
               v{APP_VERSION} &rarr;{" "}
               <strong className="text-[#0B0E14] dark:text-white">
-                v{availableUpdate.latest_version}
+                v{targetVersion}
               </strong>
             </span>
             <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25 font-bold tabular-nums">
-              Ringan • {sizeLabel}
+              {otaCapable ? `Super Ringan • ${sizeLabel}` : `Ringan • ${sizeLabel}`}
             </span>
           </div>
 
-          {/* In-app update progress bar (live native Android self-updater) */}
+          {/* In-app update progress bar (OTA live bundle & native APK fallback) */}
           {inAppUpdate.state !== "idle" && (
             <div className="glass-inset rounded-2xl p-3.5 space-y-2 border border-blue-500/25">
               <div className="flex items-center justify-between gap-2 text-xs">
                 <span className="font-bold text-[#0B0E14] dark:text-white truncate">
                   {inAppUpdate.state === "downloading"
                     ? "Mengunduh di dalam aplikasi..."
+                    : inAppUpdate.state === "verifying"
+                    ? "Memverifikasi integritas SHA-256..."
+                    : inAppUpdate.state === "extracting"
+                    ? "Menerapkan paket pembaruan..."
+                    : inAppUpdate.state === "reloading"
+                    ? "Memuat ulang SiWowok..."
                     : inAppUpdate.state === "permission_required"
                     ? "Butuh 1× izin pemasangan"
                     : inAppUpdate.state === "installing"
                     ? "Membuka pemasang Android..."
                     : "Pembaruan gagal"}
                 </span>
-                {inAppUpdate.state === "downloading" && (
+                {(inAppUpdate.state === "downloading" ||
+                  inAppUpdate.state === "verifying" ||
+                  inAppUpdate.state === "extracting" ||
+                  inAppUpdate.state === "reloading") && (
                   <span className="font-extrabold text-blue-600 dark:text-blue-300 tabular-nums shrink-0">
                     {inAppUpdate.percent}%
                   </span>
                 )}
               </div>
 
-              {(inAppUpdate.state === "downloading" ||
-                inAppUpdate.state === "installing" ||
-                inAppUpdate.state === "permission_required") && (
+              {inAppUpdate.state !== "error" && (
                 <div className="w-full h-2.5 rounded-full bg-slate-900/15 dark:bg-white/10 overflow-hidden">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-blue-500 via-indigo-400 to-cyan-400 transition-[width] duration-200"
@@ -1460,6 +1587,10 @@ export default function App() {
                       width: `${
                         inAppUpdate.state === "downloading"
                           ? Math.max(4, inAppUpdate.percent)
+                          : inAppUpdate.state === "verifying"
+                          ? 90
+                          : inAppUpdate.state === "extracting"
+                          ? 95
                           : 100
                       }%`,
                     }}
@@ -1475,9 +1606,13 @@ export default function App() {
                 }`}
               >
                 {inAppUpdate.state === "downloading" && inAppUpdate.totalBytes > 0
-                  ? `${formatBytesMb(inAppUpdate.downloadedBytes)} / ${formatBytesMb(
+                  ? `${formatBytesCompact(inAppUpdate.downloadedBytes)} / ${formatBytesCompact(
                       inAppUpdate.totalBytes
-                    )} • Otomatis pasang setelah selesai`
+                    )} • ${
+                      otaCapable
+                        ? "Langsung aktif tanpa install ulang"
+                        : "Otomatis pasang setelah selesai"
+                    }`
                   : inAppUpdate.message}
               </div>
             </div>
@@ -1499,6 +1634,12 @@ export default function App() {
                       <RefreshCw className="w-4 h-4 animate-spin" />
                       {inAppUpdate.state === "downloading"
                         ? `Mengunduh ${inAppUpdate.percent}%...`
+                        : inAppUpdate.state === "verifying"
+                        ? "Memverifikasi..."
+                        : inAppUpdate.state === "extracting"
+                        ? "Menerapkan..."
+                        : inAppUpdate.state === "reloading"
+                        ? "Memuat Ulang..."
                         : "Membuka Pemasang..."}
                     </>
                   ) : (
@@ -1506,6 +1647,8 @@ export default function App() {
                       <Download className="w-4 h-4" />
                       {inAppUpdate.state === "error"
                         ? `Coba Lagi (${sizeLabel})`
+                        : otaCapable
+                        ? `Perbarui Instan (${sizeLabel})`
                         : inAppCapable
                         ? `Perbarui Sekarang (${sizeLabel})`
                         : `Unduh & Pasang (${sizeLabel})`}
@@ -3844,40 +3987,53 @@ export default function App() {
                     {isNativeAndroid() && (
                       <span
                         className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                          supportsInAppUpdate()
+                          supportsOtaUpdate() || supportsInAppUpdate()
                             ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30"
                             : "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30"
                         }`}
                       >
-                        {supportsInAppUpdate() ? "In-App Native Aktif" : "Mode Browser"}
+                        {supportsOtaUpdate()
+                          ? "OTA Instan Aktif"
+                          : supportsInAppUpdate()
+                          ? "In-App Native Aktif"
+                          : "Mode Browser"}
                       </span>
                     )}
                     <ChevronRight className="w-4 h-4 opacity-50" />
                   </span>
                 </button>
-                {availableUpdate && (
-                  <div className="p-3 rounded-2xl glass-inset border border-blue-500/30 space-y-2">
-                    <div className="text-xs font-bold text-[#0B0E14] dark:text-white">
-                      Versi baru v{availableUpdate.latest_version} tersedia
+                {availableUpdate && (() => {
+                  const cardOta = canUseOtaUpdate(availableUpdate);
+                  const cardVer =
+                    cardOta && availableUpdate.ota
+                      ? availableUpdate.ota.version
+                      : availableUpdate.latest_version;
+                  return (
+                    <div className="p-3 rounded-2xl glass-inset border border-blue-500/30 space-y-2">
+                      <div className="text-xs font-bold text-[#0B0E14] dark:text-white">
+                        {cardOta
+                          ? `Pembaruan instan v${cardVer} tersedia`
+                          : `Versi baru v${cardVer} tersedia`}
+                      </div>
+                      <button
+                        type="button"
+                        onPointerDown={triggerGlassRipple}
+                        onClick={() => {
+                          setUpdateDismissed(false);
+                          if (isNativeAndroid()) {
+                            triggerAndroidUpdate(availableUpdate);
+                          } else {
+                            openExternalUrl(availableUpdate.apk_url || availableUpdate.release_url);
+                          }
+                        }}
+                        className="glass-press glass-btn-primary w-full min-h-[40px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Perbarui ke v{cardVer}
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onPointerDown={triggerGlassRipple}
-                      onClick={() => {
-                        setUpdateDismissed(false);
-                        if (isNativeAndroid()) {
-                          triggerAndroidUpdate(availableUpdate);
-                        } else {
-                          openExternalUrl(availableUpdate.apk_url || availableUpdate.release_url);
-                        }
-                      }}
-                      className="glass-press glass-btn-primary w-full min-h-[40px] px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Perbarui ke v{availableUpdate.latest_version}
-                    </button>
-                  </div>
-                )}
+                  );
+                })()}
                 <button
                   type="button"
                   onPointerDown={triggerGlassRipple}

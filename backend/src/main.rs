@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod error;
 mod models;
+mod ota;
 mod reports;
 mod security;
 mod sync;
@@ -58,6 +59,8 @@ pub fn build_router(state: AppState, rate_limiter: security::RateLimiter) -> Rou
     Router::new()
         .route("/api/health", get(health_check))
         .route("/api/app/version", get(reports::get_app_version))
+        .route("/api/app/ota/manifest", get(ota::get_ota_manifest))
+        .route("/api/app/ota/bundle.zip", get(ota::download_ota_bundle))
         // Autentikasi Nomor WA + OTP
         .route("/api/auth/request-otp", post(auth::request_otp))
         .route("/api/auth/verify-otp", post(auth::verify_otp))
@@ -149,6 +152,8 @@ async fn main() {
         .expect("Gagal menginisialisasi database SQLite Wowok");
 
     tracing::info!("✅ Database SQLite (WAL Mode) siap digunakan!");
+
+    let _ = tokio::task::spawn_blocking(ota::warm_ota_bundle).await;
 
     let rate_limiter = security::RateLimiter::new();
     let state = AppState {

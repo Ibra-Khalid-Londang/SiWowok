@@ -883,5 +883,94 @@ async fn app_version_endpoint_accepts_fresh_1_and_true() {
         assert_eq!(st, StatusCode::OK, "uri {} returned {}", uri, st);
         assert_eq!(body["ok"], true);
         assert!(body["highlights"].is_array());
+        assert!(body.get("ota").is_some(), "expected ota field in /api/app/version");
+    }
+}
+
+#[test]
+fn ota_bundle_builder_is_deterministic_and_excludes_sourcemaps() {
+    use crate::ota::{build_ota_bundle_from_dir, format_ota_size};
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(format_ota_size(512), "512 B");
+    assert_eq!(format_ota_size(156_000), "152 KB");
+    assert_eq!(format_ota_size(1_572_864), "1.5 MB");
+
+    let unique = format!("siwowok_ota_test_{}", uuid::Uuid::now_v7());
+    let temp_dir = std::env::temp_dir().join(unique);
+    let assets_dir = temp_dir.join("assets");
+    std::fs::create_dir_all(&assets_dir).expect("create temp dist/assets");
+
+    // Tanpa index.html harus return Err
+    assert!(build_ota_bundle_from_dir(&temp_dir, "1.0.12").is_err());
+
+    std::fs::write(
+        temp_dir.join("index.html"),
+        "<!doctype html><html><body>SiWowok</body></html>",
+    )
+    .expect("write index.html");
+    std::fs::write(assets_dir.join("app.js"), "console.log('siwowok');").expect("write app.js");
+    std::fs::write(assets_dir.join("app.js.map"), "{\"version\":3}").expect("write map");
+    std::fs::write(assets_dir.join("app.js.MAP"), "{\"version\":3}").expect("write uppercase map");
+    std::fs::write(temp_dir.join("stray.bak"), "backup").expect("write bak file");
+    std::fs::write(temp_dir.join(".hidden"), "secret").expect("write hidden file");
+
+    let b1 = build_ota_bundle_from_dir(&temp_dir, "v1.0.12").expect("build bundle 1");
+    let b2 = build_ota_bundle_from_dir(&temp_dir, "1.0.12").expect("build bundle 2");
+
+    assert_eq!(b1.manifest.version, "1.0.12");
+    assert_eq!(b1.manifest.file_count, 2, "must exclude .map/.MAP/.bak/.hidden files");
+    assert_eq!(b1.manifest.sha256, b2.manifest.sha256, "zip must be deterministic");
+    assert_eq!(b1.zip_bytes, b2.zip_bytes);
+
+    let computed_sha = hex::encode(Sha256::digest(&b1.zip_bytes));
+    assert_eq!(b1.manifest.sha256, computed_sha);
+
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(&b1.zip_bytes)).expect("open built zip");
+    let names: Vec<String> = (0..archive.len())
+        .map(|i| archive.by_index(i).unwrap().name().to_string())
+        .collect();
+    assert_eq!(names, vec!["assets/app.js", "index.html"]);
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn ota_endpoints_return_valid_json_and_cache_headers() {
+    let app = setup_test_app().await;
+    let (st, headers, body_txt) =
+        send_request(&app, Method::GET, "/api/app/ota/manifest", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let body: Value = serde_json::from_str(&body_txt).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["bundle_url"], "/api/app/ota/bundle.zip");
+
+    let (bundle_st, bundle_headers, _) =
+        send_request(&app, Method::GET, "/api/app/ota/bundle.zip", None, None).await;
+    if body["available"] == true {
+        assert_eq!(bundle_st, StatusCode::OK);
+        assert_eq!(
+            bundle_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/zip")
+        );
+        assert_eq!(
+            bundle_headers
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert!(bundle_headers.get("x-ota-sha256").is_some());
+        assert!(bundle_headers.get(header::ETAG).is_some());
+    } else {
+        assert_eq!(bundle_st, StatusCode::NOT_FOUND);
     }
 }

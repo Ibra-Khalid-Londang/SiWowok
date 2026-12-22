@@ -488,7 +488,21 @@ export async function uploadReceiptToWowok(file: File, caption: string) {
   });
 }
 
-export const APP_VERSION = "1.0.11";
+export const APP_VERSION = "1.0.12";
+
+export interface OtaManifestInfo {
+  ok: boolean;
+  available: boolean;
+  version: string;
+  min_native_version: string;
+  sha256: string;
+  size_bytes: number;
+  size_label: string;
+  bundle_url: string;
+  file_count: number;
+  highlights: string[];
+  mandatory: boolean;
+}
 
 export interface AppVersionInfo {
   ok: boolean;
@@ -504,20 +518,36 @@ export interface AppVersionInfo {
   mandatory: boolean;
   published_at: string | null;
   cached: boolean;
+  ota?: OtaManifestInfo | null;
+}
+
+export function resolveApiUrl(path: string): string {
+  const trimmed = path.trim();
+  if (!trimmed || trimmed.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    throw new Error("URL API relatif tidak valid");
+  }
+  const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  if (normalized.includes("..") || normalized.includes("\\")) {
+    throw new Error("Path API tidak aman");
+  }
+  return `${API_BASE}${normalized}`;
+}
+
+export function parseSemverTuple(raw: string): [number, number, number] | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().replace(/^[vV]/, "").split(/[-+]/)[0];
+  if (!/^[0-9]{1,5}(\.[0-9]{1,5}){0,2}$/.test(clean)) return null;
+  const parts = clean.split(".");
+  const a = Number(parts[0]);
+  const b = Number(parts[1] ?? "0");
+  const c = Number(parts[2] ?? "0");
+  if (![a, b, c].every((n) => Number.isInteger(n) && n >= 0)) return null;
+  return [a, b, c];
 }
 
 export function isNewerSemver(current: string, latest: string): boolean {
-  const parse = (v: string): [number, number, number] | null => {
-    const clean = v.trim().replace(/^[vV]/, "").split(/[-+]/)[0];
-    const parts = clean.split(".");
-    const a = Number(parts[0]);
-    const b = Number(parts[1] ?? "0");
-    const c = Number(parts[2] ?? "0");
-    if ([a, b, c].some((n) => Number.isNaN(n) || n < 0)) return null;
-    return [a, b, c];
-  };
-  const ca = parse(current);
-  const cb = parse(latest);
+  const ca = parseSemverTuple(current);
+  const cb = parseSemverTuple(latest);
   if (!ca || !cb) return false;
   for (let i = 0; i < 3; i++) {
     if (cb[i] > ca[i]) return true;
@@ -526,18 +556,74 @@ export function isNewerSemver(current: string, latest: string): boolean {
   return false;
 }
 
+export function isVersionAtLeast(current: string, minimum: string): boolean {
+  const ca = parseSemverTuple(current);
+  const cm = parseSemverTuple(minimum);
+  if (!ca || !cm) return false;
+  for (let i = 0; i < 3; i++) {
+    if (ca[i] > cm[i]) return true;
+    if (ca[i] < cm[i]) return false;
+  }
+  return true;
+}
+
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+}
+
 export async function fetchLatestAppVersion(
   forceFresh = false
 ): Promise<AppVersionInfo | null> {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), 8000);
   try {
     const qs = forceFresh ? "?fresh=true" : "";
     const resp = await fetch(`${API_BASE}/api/app/version${qs}`, {
       cache: "no-store",
+      signal: ctrl.signal,
     });
     if (!resp.ok) return null;
-    const data = (await resp.json()) as AppVersionInfo;
-    return data && data.ok ? data : null;
+    const data = (await resp.json()) as Partial<AppVersionInfo> | null;
+    if (!data || data.ok !== true || typeof data.latest_version !== "string") {
+      return null;
+    }
+    const safeOta =
+      data.ota &&
+      typeof data.ota === "object" &&
+      data.ota.available === true &&
+      typeof data.ota.version === "string" &&
+      typeof data.ota.min_native_version === "string" &&
+      typeof data.ota.sha256 === "string" &&
+      typeof data.ota.bundle_url === "string"
+        ? {
+            ...data.ota,
+            highlights: normalizeStringList(data.ota.highlights),
+          }
+        : null;
+
+    return {
+      ok: true,
+      current_server_version:
+        typeof data.current_server_version === "string"
+          ? data.current_server_version
+          : APP_VERSION,
+      latest_version: data.latest_version,
+      release_url: typeof data.release_url === "string" ? data.release_url : "",
+      apk_url: typeof data.apk_url === "string" ? data.apk_url : null,
+      apk_name: typeof data.apk_name === "string" ? data.apk_name : null,
+      apk_size_bytes: typeof data.apk_size_bytes === "number" ? data.apk_size_bytes : null,
+      apk_size_label: typeof data.apk_size_label === "string" ? data.apk_size_label : null,
+      release_notes: typeof data.release_notes === "string" ? data.release_notes : null,
+      highlights: normalizeStringList(data.highlights),
+      mandatory: Boolean(data.mandatory),
+      published_at: typeof data.published_at === "string" ? data.published_at : null,
+      cached: Boolean(data.cached),
+      ota: safeOta,
+    };
   } catch {
     return null;
+  } finally {
+    window.clearTimeout(timer);
   }
 }

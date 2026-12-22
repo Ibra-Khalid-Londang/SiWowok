@@ -94,6 +94,7 @@ pub struct AppVersionInfo {
     pub mandatory: bool,
     pub published_at: Option<String>,
     pub cached: bool,
+    pub ota: Option<crate::ota::OtaManifestInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -697,14 +698,17 @@ fn fallback_version_info() -> AppVersionInfo {
         mandatory: false,
         published_at: None,
         cached: false,
+        ota: crate::ota::current_ota_manifest(),
     }
 }
 
 /// GET /api/app/version?fresh=true (atau ?fresh=1)
 /// Mengecek rilis terbaru dari GitHub Releases dengan cache memori 3 menit + cooldown 60 detik
 /// agar manual check tetap responsif tanpa menghabiskan kuota GitHub API.
-pub async fn get_app_version(Query(q): Query<VersionQuery>) -> Json<Value> {
+pub async fn get_app_version(Query(q): Query<VersionQuery>) -> Response {
     let bypass_cache = is_fresh_requested(q.fresh.as_deref());
+    let mut result_info: Option<AppVersionInfo> = None;
+
     if let Ok(guard) = version_cache().lock() {
         if let Some((ts, ref info)) = *guard {
             let elapsed = ts.elapsed();
@@ -713,25 +717,32 @@ pub async fn get_app_version(Query(q): Query<VersionQuery>) -> Json<Value> {
             if can_serve_cache {
                 let mut cloned = info.clone();
                 cloned.cached = true;
-                return Json(
-                    serde_json::to_value(cloned).unwrap_or_else(|_| json!({ "ok": true })),
-                );
+                cloned.ota = crate::ota::current_ota_manifest();
+                result_info = Some(cloned);
             }
         }
     }
 
-    let fetched = fetch_latest_github_release().await;
-    let info = match fetched {
-        Some(v) => {
-            if let Ok(mut guard) = version_cache().lock() {
-                *guard = Some((Instant::now(), v.clone()));
+    let info = match result_info {
+        Some(cached_info) => cached_info,
+        None => match fetch_latest_github_release().await {
+            Some(v) => {
+                if let Ok(mut guard) = version_cache().lock() {
+                    *guard = Some((Instant::now(), v.clone()));
+                }
+                v
             }
-            v
-        }
-        None => fallback_version_info(),
+            None => fallback_version_info(),
+        },
     };
 
-    Json(serde_json::to_value(info).unwrap_or_else(|_| json!({ "ok": true })))
+    let payload = serde_json::to_value(info).unwrap_or_else(|_| json!({ "ok": true }));
+    let mut resp = (StatusCode::OK, Json(payload)).into_response();
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
 }
 
 async fn fetch_latest_github_release() -> Option<AppVersionInfo> {
@@ -794,6 +805,8 @@ async fn fetch_latest_github_release() -> Option<AppVersionInfo> {
         apk_size_label = Some("~6 MB".to_string());
     }
 
+    // Biarkan latest_version tetap mengikuti tag rilis APK GitHub agar klien lama non-OTA
+    // tidak terjebak loop wajib update ketika ada rilis OTA web-only di server.
     Some(AppVersionInfo {
         ok: true,
         current_server_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -808,5 +821,6 @@ async fn fetch_latest_github_release() -> Option<AppVersionInfo> {
         mandatory: true,
         published_at,
         cached: false,
+        ota: crate::ota::current_ota_manifest(),
     })
 }

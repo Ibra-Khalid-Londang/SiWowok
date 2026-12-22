@@ -238,11 +238,13 @@ jobs:
           provider_path.write_text(provider_src, encoding="utf-8")
           print(f"=== Created {provider_path} ===")
 
-          kotlin_src = textwrap.dedent(f"""\
-              package {pkg_name}
+          kotlin_src = textwrap.dedent(r"""
+              package __PKG_NAME__
 
               import android.content.Intent
+              import android.graphics.Bitmap
               import android.net.Uri
+              import android.net.http.SslError
               import android.os.Build
               import android.os.Bundle
               import android.os.Handler
@@ -251,39 +253,385 @@ jobs:
               import android.view.View
               import android.view.ViewGroup
               import android.webkit.JavascriptInterface
+              import android.webkit.RenderProcessGoneDetail
+              import android.webkit.SslErrorHandler
+              import android.webkit.WebResourceError
+              import android.webkit.WebResourceRequest
+              import android.webkit.WebResourceResponse
               import android.webkit.WebView
+              import android.webkit.WebViewClient
               import androidx.activity.enableEdgeToEdge
               import androidx.core.content.FileProvider
               import androidx.core.view.ViewCompat
               import androidx.core.view.WindowInsetsCompat
+              import androidx.webkit.WebViewCompat
+              import androidx.webkit.WebViewFeature
+              import org.json.JSONArray
               import org.json.JSONObject
+              import java.io.BufferedInputStream
               import java.io.File
               import java.io.FileInputStream
               import java.io.FileOutputStream
               import java.net.HttpURLConnection
               import java.net.URL
+              import java.security.MessageDigest
+              import java.util.Locale
               import java.util.concurrent.atomic.AtomicBoolean
+              import java.util.zip.ZipInputStream
 
-              class MainActivity : TauriActivity() {{
+              class MainActivity : TauriActivity() {
                   private var topInsetDp: Int = 0
                   private var bottomInsetDp: Int = 0
                   private var bridgeAttached: Boolean = false
+                  @Volatile private var otaClientInstalled: Boolean = false
                   private var mainWebView: WebView? = null
                   private val isDownloading = AtomicBoolean(false)
+                  private val isOtaUpdating = AtomicBoolean(false)
+                  private val otaLock = Any()
                   private var pendingInstallFile: File? = null
 
-                  companion object {{
+                  companion object {
                       private const val ALLOWED_START_PREFIX = "https://github.com/Ibra-Khalid-Londang/SiWowok/"
-                      private val ALLOWED_HOSTS = setOf(
+                      private val ALLOWED_OTA_START_PREFIXES = listOf(
+                          "http://48.193.41.5/api/app/ota/",
+                          "https://48.193.41.5/api/app/ota/",
+                          "https://github.com/Ibra-Khalid-Londang/SiWowok/"
+                      )
+                      private val ALLOWED_RELEASE_HOSTS = setOf(
                           "github.com",
                           "objects.githubusercontent.com",
                           "release-assets.githubusercontent.com",
                           "github-releases.githubusercontent.com"
                       )
+                      private val ALLOWED_OTA_HTTP_HOSTS = setOf("48.193.41.5")
+                      private const val OTA_DIR_NAME = "siwowok_ota"
+                      private const val OTA_ACTIVE_FILE = "active.json"
+                      private const val OTA_QUARANTINE_FILE = "quarantine.json"
+                      private const val OTA_ORIGIN_URL = "http://tauri.localhost/"
                       private const val MAX_APK_BYTES = 50L * 1024L * 1024L
                       private const val MIN_APK_BYTES = 100L * 1024L
+                      private const val MAX_OTA_ZIP_BYTES = 15L * 1024L * 1024L
+                      private const val MAX_OTA_UNCOMPRESSED_BYTES = 25L * 1024L * 1024L
+                      private const val MAX_OTA_FILES = 200
+                      private const val MAX_OTA_BOOT_ATTEMPTS = 2
                       private const val MAX_REDIRECTS = 5
-                  }}
+                      private val SHA256_REGEX = Regex("^[0-9a-fA-F]{64}$")
+                      private val VERSION_REGEX = Regex("^[0-9]{1,5}(\\.[0-9]{1,5}){1,2}$")
+                  }
+
+                  private fun otaRootDir(): File = File(filesDir, OTA_DIR_NAME)
+
+                  private fun otaActiveMetaFile(): File = File(otaRootDir(), OTA_ACTIVE_FILE)
+
+                  private fun otaQuarantineFile(): File = File(otaRootDir(), OTA_QUARANTINE_FILE)
+
+                  private fun getInstalledNativeVersion(): String {
+                      return try {
+                          val info = packageManager.getPackageInfo(packageName, 0)
+                          val raw = info.versionName?.trim()?.removePrefix("v")?.removePrefix("V")
+                          if (!raw.isNullOrEmpty()) raw else "1.0.12"
+                      } catch (_: Exception) {
+                          "1.0.12"
+                      }
+                  }
+
+                  private fun parseSemverTuple(raw: String): Triple<Long, Long, Long>? {
+                      val clean = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-').substringBefore('+')
+                      if (!VERSION_REGEX.matches(clean)) return null
+                      val parts = clean.split('.')
+                      val major = parts.getOrNull(0)?.toLongOrNull() ?: return null
+                      val minor = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+                      val patch = parts.getOrNull(2)?.toLongOrNull() ?: 0L
+                      return Triple(major, minor, patch)
+                  }
+
+                  private fun compareSemver(a: String, b: String): Int? {
+                      val ta = parseSemverTuple(a) ?: return null
+                      val tb = parseSemverTuple(b) ?: return null
+                      if (ta.first != tb.first) return ta.first.compareTo(tb.first)
+                      if (ta.second != tb.second) return ta.second.compareTo(tb.second)
+                      return ta.third.compareTo(tb.third)
+                  }
+
+                  private fun isQuarantinedSha(sha256: String): Boolean {
+                      synchronized(otaLock) {
+                          return try {
+                              val qf = otaQuarantineFile()
+                              if (!qf.isFile) return false
+                              val arr = JSONArray(qf.readText(Charsets.UTF_8))
+                              val lower = sha256.lowercase(Locale.ROOT)
+                              (0 until arr.length()).any { arr.optString(it, "").lowercase(Locale.ROOT) == lower }
+                          } catch (_: Exception) {
+                              false
+                          }
+                      }
+                  }
+
+                  private fun quarantineSha(sha256: String) {
+                      if (sha256.isBlank()) return
+                      try {
+                          val qf = otaQuarantineFile()
+                          val arr = if (qf.isFile) {
+                              try { JSONArray(qf.readText(Charsets.UTF_8)) } catch (_: Exception) { JSONArray() }
+                          } else {
+                              JSONArray()
+                          }
+                          val lower = sha256.lowercase(Locale.ROOT)
+                          val exists = (0 until arr.length()).any { arr.optString(it, "").lowercase(Locale.ROOT) == lower }
+                          if (!exists) {
+                              arr.put(lower)
+                              writeFileAtomically(qf, arr.toString())
+                          }
+                      } catch (_: Exception) {
+                      }
+                  }
+
+                  private fun writeFileAtomically(target: File, content: String) {
+                      val parent = target.parentFile ?: return
+                      parent.mkdirs()
+                      val tmp = File(parent, target.name + ".tmp")
+                      FileOutputStream(tmp).use { fos ->
+                          fos.write(content.toByteArray(Charsets.UTF_8))
+                          fos.flush()
+                          fos.fd.sync()
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                          java.nio.file.Files.move(
+                              tmp.toPath(),
+                              target.toPath(),
+                              java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                              java.nio.file.StandardCopyOption.ATOMIC_MOVE
+                          )
+                      } else if (!tmp.renameTo(target)) {
+                          tmp.delete()
+                          throw IllegalStateException("Atomic rename gagal untuk " + target.name)
+                      }
+                  }
+
+                  private fun readActiveOtaVersion(): String {
+                      synchronized(otaLock) {
+                          return try {
+                              val metaFile = otaActiveMetaFile()
+                              if (!metaFile.isFile) return ""
+                              val json = JSONObject(metaFile.readText(Charsets.UTF_8))
+                              json.optString("version", "")
+                          } catch (_: Exception) {
+                              ""
+                          }
+                      }
+                  }
+
+                  private fun confirmOtaHealthy() {
+                      synchronized(otaLock) {
+                          try {
+                              val metaFile = otaActiveMetaFile()
+                              if (!metaFile.isFile) return
+                              val json = JSONObject(metaFile.readText(Charsets.UTF_8))
+                              if (!json.optBoolean("pendingVerify", false)) return
+                              json.put("pendingVerify", false)
+                              json.put("bootAttempts", 0)
+                              writeFileAtomically(metaFile, json.toString())
+                          } catch (_: Exception) {
+                          }
+                      }
+                  }
+
+                  private fun resolveActiveOtaDir(forMainFrame: Boolean): File? {
+                      synchronized(otaLock) {
+                          val metaFile = otaActiveMetaFile()
+                          if (!metaFile.isFile) return null
+                          return try {
+                              val json = JSONObject(metaFile.readText(Charsets.UTF_8))
+                              val otaVer = json.optString("version", "").trim()
+                              val metaNativeVer = json.optString("nativeVersion", "").trim()
+                              val dirName = json.optString("dir", "").trim()
+                              val sha256 = json.optString("sha256", "").trim()
+                              val installedNative = getInstalledNativeVersion()
+                              val cmp = compareSemver(otaVer, installedNative)
+                              if (otaVer.isEmpty() || dirName.isEmpty() ||
+                                  metaNativeVer != installedNative ||
+                                  cmp == null || cmp <= 0 ||
+                                  isQuarantinedSha(sha256)
+                              ) {
+                                  metaFile.delete()
+                                  return null
+                              }
+                              val canonicalOtaRoot = otaRootDir().canonicalPath + File.separator
+                              val bundleDir = File(otaRootDir(), dirName)
+                              if (!bundleDir.canonicalPath.startsWith(canonicalOtaRoot) ||
+                                  !File(bundleDir, "index.html").isFile
+                              ) {
+                                  metaFile.delete()
+                                  return null
+                              }
+                              if (forMainFrame && json.optBoolean("pendingVerify", false)) {
+                                  val attempts = json.optInt("bootAttempts", 0) + 1
+                                  if (attempts >= MAX_OTA_BOOT_ATTEMPTS) {
+                                      quarantineSha(sha256)
+                                      metaFile.delete()
+                                      return null
+                                  }
+                                  json.put("bootAttempts", attempts)
+                                  writeFileAtomically(metaFile, json.toString())
+                              }
+                              bundleDir
+                          } catch (_: Exception) {
+                              try { metaFile.delete() } catch (_: Exception) {}
+                              null
+                          }
+                      }
+                  }
+
+                  private fun guessMimeType(fileName: String): Pair<String, String?> {
+                      val ext = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                      return when (ext) {
+                          "html", "htm" -> "text/html" to "UTF-8"
+                          "js", "mjs" -> "application/javascript" to "UTF-8"
+                          "css" -> "text/css" to "UTF-8"
+                          "json", "webmanifest" -> "application/json" to "UTF-8"
+                          "svg" -> "image/svg+xml" to "UTF-8"
+                          "png" -> "image/png" to null
+                          "jpg", "jpeg" -> "image/jpeg" to null
+                          "webp" -> "image/webp" to null
+                          "ico" -> "image/x-icon" to null
+                          "woff2" -> "font/woff2" to null
+                          "woff" -> "font/woff" to null
+                          "wasm" -> "application/wasm" to null
+                          "txt" -> "text/plain" to "UTF-8"
+                          else -> "application/octet-stream" to null
+                      }
+                  }
+
+                  private fun resolveOtaFileResponse(request: WebResourceRequest): WebResourceResponse? {
+                      if (!request.method.equals("GET", ignoreCase = true)) return null
+                      val reqUri = request.url ?: return null
+                      val scheme = reqUri.scheme?.lowercase(Locale.ROOT) ?: return null
+                      if (scheme != "http" && scheme != "https") return null
+                      val host = reqUri.host?.lowercase(Locale.ROOT)?.trimEnd('.') ?: return null
+                      if (host != "tauri.localhost") return null
+                      val port = reqUri.port
+                      if (port != -1 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))) {
+                          return null
+                      }
+
+                      val activeDir = resolveActiveOtaDir(forMainFrame = request.isForMainFrame) ?: return null
+                      val rawPath = (reqUri.path ?: "/").trimStart('/')
+                      val effectiveRelPath = when {
+                          rawPath.isEmpty() -> "index.html"
+                          request.isForMainFrame && !rawPath.substringAfterLast('/').contains('.') -> "index.html"
+                          else -> rawPath
+                      }
+                      if (effectiveRelPath.contains("..") || effectiveRelPath.contains('\\') || effectiveRelPath.contains(';')) {
+                          return null
+                      }
+
+                      return try {
+                          val canonicalRoot = activeDir.canonicalPath + File.separator
+                          val candidate = File(activeDir, effectiveRelPath)
+                          val canonicalTarget = candidate.canonicalPath
+                          if (!canonicalTarget.startsWith(canonicalRoot) || !candidate.isFile) {
+                              null
+                          } else {
+                              val (mime, encoding) = guessMimeType(candidate.name)
+                              val headers = mapOf(
+                                  "Cache-Control" to "no-store",
+                                  "X-Content-Type-Options" to "nosniff"
+                              )
+                              WebResourceResponse(
+                                  mime,
+                                  encoding,
+                                  200,
+                                  "OK",
+                                  headers,
+                                  FileInputStream(candidate)
+                              )
+                          }
+                      } catch (_: Exception) {
+                          null
+                      }
+                  }
+
+                  inner class OtaWebViewClient(private val delegate: WebViewClient) : WebViewClient() {
+                      override fun shouldInterceptRequest(
+                          view: WebView?,
+                          request: WebResourceRequest?
+                      ): WebResourceResponse? {
+                          if (view != null && request != null) {
+                              val otaResp = resolveOtaFileResponse(request)
+                              if (otaResp != null) {
+                                  if (request.isForMainFrame) {
+                                      // Keep RustWebViewClient.servedMainFrameUrl updated so onPageStarted does not loop
+                                      try {
+                                          delegate.shouldInterceptRequest(view, request)?.data?.close()
+                                      } catch (_: Exception) {
+                                      }
+                                  }
+                                  return otaResp
+                              }
+                          }
+                          return delegate.shouldInterceptRequest(view, request)
+                      }
+
+                      override fun shouldOverrideUrlLoading(
+                          view: WebView?,
+                          request: WebResourceRequest?
+                      ): Boolean {
+                          return delegate.shouldOverrideUrlLoading(view, request)
+                      }
+
+                      @Deprecated("Deprecated in Java")
+                      override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                          @Suppress("DEPRECATION")
+                          return delegate.shouldOverrideUrlLoading(view, url)
+                      }
+
+                      override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                          delegate.onPageStarted(view, url, favicon)
+                      }
+
+                      override fun onPageFinished(view: WebView?, url: String?) {
+                          delegate.onPageFinished(view, url)
+                      }
+
+                      override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                          delegate.doUpdateVisitedHistory(view, url, isReload)
+                      }
+
+                      override fun onReceivedError(
+                          view: WebView?,
+                          request: WebResourceRequest?,
+                          error: WebResourceError?
+                      ) {
+                          delegate.onReceivedError(view, request, error)
+                      }
+
+                      override fun onReceivedHttpError(
+                          view: WebView?,
+                          request: WebResourceRequest?,
+                          errorResponse: WebResourceResponse?
+                      ) {
+                          delegate.onReceivedHttpError(view, request, errorResponse)
+                      }
+
+                      override fun onReceivedSslError(
+                          view: WebView?,
+                          handler: SslErrorHandler?,
+                          error: SslError?
+                      ) {
+                          delegate.onReceivedSslError(view, handler, error)
+                      }
+
+                      override fun onRenderProcessGone(
+                          view: WebView?,
+                          detail: RenderProcessGoneDetail?
+                      ): Boolean {
+                          return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                              delegate.onRenderProcessGone(view, detail)
+                          } else {
+                              false
+                          }
+                      }
+                  }
 
                   private fun emitUpdateEvent(
                       state: String,
@@ -291,7 +639,7 @@ jobs:
                       downloadedBytes: Long = 0L,
                       totalBytes: Long = 0L,
                       message: String = ""
-                  ) {{
+                  ) {
                       val payload = JSONObject()
                       payload.put("state", state)
                       payload.put("percent", percent)
@@ -299,18 +647,18 @@ jobs:
                       payload.put("totalBytes", totalBytes)
                       payload.put("message", message)
                       val js = "window.__siwowokUpdateEvent && window.__siwowokUpdateEvent(" + payload.toString() + ");"
-                      runOnUiThread {{
+                      runOnUiThread {
                           val wv = mainWebView ?: findWebView(findViewById(android.R.id.content))
                           wv?.evaluateJavascript(js, null)
-                      }}
-                  }}
+                      }
+                  }
 
-                  private fun launchApkInstaller(apkFile: File) {{
-                      if (!apkFile.exists() || apkFile.length() < MIN_APK_BYTES) {{
+                  private fun launchApkInstaller(apkFile: File) {
+                      if (!apkFile.exists() || apkFile.length() < MIN_APK_BYTES) {
                           emitUpdateEvent("error", message = "File pembaruan tidak valid atau belum lengkap.")
                           return
-                      }}
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {{
+                      }
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
                           pendingInstallFile = apkFile
                           emitUpdateEvent(
                               "permission_required",
@@ -319,18 +667,18 @@ jobs:
                               totalBytes = apkFile.length(),
                               message = "Aktifkan izin 'Izinkan dari sumber ini' sekali saja, lalu kembali ke SiWowok."
                           )
-                          try {{
+                          try {
                               val permIntent = Intent(
                                   Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                   Uri.parse("package:" + packageName)
                               )
                               permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                               startActivity(permIntent)
-                          }} catch (_: Exception) {{
+                          } catch (_: Exception) {
                               emitUpdateEvent("error", message = "Gagal membuka pengaturan izin pasang aplikasi.")
-                          }}
+                          }
                           return
-                      }}
+                      }
 
                       pendingInstallFile = null
                       emitUpdateEvent(
@@ -340,118 +688,418 @@ jobs:
                           totalBytes = apkFile.length(),
                           message = "Membuka pemasang pembaruan Android..."
                       )
-                      try {{
+                      try {
                           val authority = packageName + ".updateprovider"
                           val apkUri = FileProvider.getUriForFile(this, authority, apkFile)
                           val installIntent = Intent(Intent.ACTION_VIEW)
                           installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive")
                           installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                           startActivity(installIntent)
-                      }} catch (e: Exception) {{
-                          emitUpdateEvent("error", message = "Gagal membuka installer: " + (e.message ?: "error"))
-                      }}
-                  }}
+                      } catch (_: Exception) {
+                          emitUpdateEvent("error", message = "Gagal membuka pemasang pembaruan Android.")
+                      }
+                  }
 
-                  private fun isAllowedDownloadUrl(rawUrl: String): Boolean {{
-                      return try {{
+                  private fun isAllowedDownloadUrl(rawUrl: String): Boolean {
+                      return try {
                           val parsed = URL(rawUrl)
-                          parsed.protocol.equals("https", ignoreCase = true) &&
-                              ALLOWED_HOSTS.contains(parsed.host.lowercase())
-                      }} catch (_: Exception) {{
+                          if (parsed.userInfo != null) return false
+                          val proto = parsed.protocol.lowercase(Locale.ROOT)
+                          val host = parsed.host.lowercase(Locale.ROOT)
+                          val port = parsed.port
+                          val path = parsed.path ?: ""
+                          if (proto != "https" || (port != -1 && port != 443)) return false
+                          if (path.contains("..") || path.contains(';')) return false
+                          if (host == "github.com") {
+                              path.startsWith("/Ibra-Khalid-Londang/SiWowok/")
+                          } else {
+                              ALLOWED_RELEASE_HOSTS.contains(host)
+                          }
+                      } catch (_: Exception) {
                           false
-                      }}
-                  }}
+                      }
+                  }
 
-                  private fun hasZipMagic(file: File): Boolean {{
-                      return try {{
-                          FileInputStream(file).use {{ fis ->
+                  private fun isAllowedOtaUrl(rawUrl: String, prevProto: String?): Boolean {
+                      return try {
+                          val parsed = URL(rawUrl)
+                          if (parsed.userInfo != null) return false
+                          val proto = parsed.protocol.lowercase(Locale.ROOT)
+                          val host = parsed.host.lowercase(Locale.ROOT)
+                          val port = parsed.port
+                          val path = parsed.path ?: ""
+                          if (prevProto == "https" && proto == "http") return false
+                          if (path.contains("..") || path.contains(';')) return false
+                          when (proto) {
+                              "https" -> {
+                                  if (port != -1 && port != 443) return false
+                                  if (host == "48.193.41.5") {
+                                      path.startsWith("/api/app/ota/")
+                                  } else if (host == "github.com") {
+                                      path.startsWith("/Ibra-Khalid-Londang/SiWowok/")
+                                  } else {
+                                      ALLOWED_RELEASE_HOSTS.contains(host)
+                                  }
+                              }
+                              "http" -> {
+                                  if (port != -1 && port != 80) return false
+                                  ALLOWED_OTA_HTTP_HOSTS.contains(host) && path.startsWith("/api/app/ota/")
+                              }
+                              else -> false
+                          }
+                      } catch (_: Exception) {
+                          false
+                      }
+                  }
+
+                  private fun hasZipMagic(file: File): Boolean {
+                      return try {
+                          FileInputStream(file).use { fis ->
                               val hdr = ByteArray(4)
                               fis.read(hdr) == 4 &&
                                   hdr[0] == 0x50.toByte() &&
                                   hdr[1] == 0x4B.toByte() &&
                                   hdr[2] == 0x03.toByte() &&
                                   hdr[3] == 0x04.toByte()
-                          }}
-                      }} catch (_: Exception) {{
+                          }
+                      } catch (_: Exception) {
                           false
-                      }}
-                  }}
+                      }
+                  }
 
-                  private fun downloadAndInstallApk(startUrl: String) {{
-                      if (!isDownloading.compareAndSet(false, true)) {{
+                  private fun constantTimeEqualsHex(a: String, b: String): Boolean {
+                      val ba = a.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8)
+                      val bb = b.lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8)
+                      return MessageDigest.isEqual(ba, bb)
+                  }
+
+                  private fun downloadAndApplyOta(startUrl: String, expectedSha256: String, targetVersion: String) {
+                      if (!isOtaUpdating.compareAndSet(false, true)) {
                           return
-                      }}
-                      Thread {{
+                      }
+                      Thread {
+                          var conn: HttpURLConnection? = null
+                          val otaRoot = otaRootDir()
+                          otaRoot.mkdirs()
+                          // Bersihkan folder stage sisa crash sebelumnya
+                          otaRoot.listFiles()?.forEach { child ->
+                              if (child.isDirectory && child.name.startsWith("stage_")) {
+                                  child.deleteRecursively()
+                              }
+                          }
+                          val shaPrefix = expectedSha256.lowercase(Locale.ROOT).take(8)
+                          val tmpZip = File(otaRoot, "bundle-" + targetVersion + "-" + shaPrefix + ".zip.tmp")
+                          val stageDir = File(otaRoot, "stage_" + targetVersion + "_" + System.currentTimeMillis())
+                          val finalDirName = "v_" + targetVersion + "_" + shaPrefix
+                          val finalDir = File(otaRoot, finalDirName)
+                          try {
+                              if (isQuarantinedSha(expectedSha256)) {
+                                  throw SecurityException("Paket OTA ini ditandai tidak stabil sebelumnya.")
+                              }
+                              emitUpdateEvent("downloading", percent = 0, message = "Mengunduh pembaruan instan...")
+                              var currentUrl = startUrl
+                              var prevProto: String? = null
+                              var redirectCount = 0
+                              var responseCode: Int
+
+                              while (true) {
+                                  if (!isAllowedOtaUrl(currentUrl, prevProto)) {
+                                      throw SecurityException("Domain OTA tidak diizinkan.")
+                                  }
+                                  prevProto = URL(currentUrl).protocol.lowercase(Locale.ROOT)
+                                  conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                                      instanceFollowRedirects = false
+                                      connectTimeout = 10000
+                                      readTimeout = 20000
+                                      setRequestProperty("User-Agent", "SiWowok-Android-OTA/1.0")
+                                  }
+                                  responseCode = conn.responseCode
+                                  if (responseCode in 301..303 || responseCode == 307 || responseCode == 308) {
+                                      redirectCount++
+                                      if (redirectCount > MAX_REDIRECTS) {
+                                          throw IllegalStateException("Terlalu banyak pengalihan URL OTA.")
+                                      }
+                                      val nextLoc = conn.getHeaderField("Location")
+                                          ?: throw IllegalStateException("Header redirect OTA kosong.")
+                                      val resolved = URL(URL(currentUrl), nextLoc).toString()
+                                      conn.disconnect()
+                                      currentUrl = resolved
+                                      continue
+                                  }
+                                  break
+                              }
+
+                              if (responseCode !in 200..299) {
+                                  throw IllegalStateException("Server OTA mengembalikan status HTTP " + responseCode)
+                              }
+
+                              val activeConn = conn ?: throw IllegalStateException("Koneksi OTA gagal.")
+                              val totalBytes = activeConn.contentLengthLong
+                              if (totalBytes > MAX_OTA_ZIP_BYTES) {
+                                  throw IllegalStateException("Ukuran paket OTA melebihi batas aman.")
+                              }
+
+                              if (tmpZip.exists()) tmpZip.delete()
+                              val digest = MessageDigest.getInstance("SHA-256")
+                              var downloaded = 0L
+                              var lastReportTime = 0L
+                              var lastReportPct = -1
+
+                              activeConn.inputStream.use { input ->
+                                  FileOutputStream(tmpZip).use { output ->
+                                      val buf = ByteArray(16 * 1024)
+                                      while (true) {
+                                          val read = input.read(buf)
+                                          if (read <= 0) break
+                                          downloaded += read
+                                          if (downloaded > MAX_OTA_ZIP_BYTES) {
+                                              throw IllegalStateException("Paket OTA melebihi 15 MB.")
+                                          }
+                                          digest.update(buf, 0, read)
+                                          output.write(buf, 0, read)
+                                          val pct = if (totalBytes > 0L) {
+                                              ((downloaded * 85L) / totalBytes).toInt().coerceIn(0, 85)
+                                          } else {
+                                              40
+                                          }
+                                          val now = System.currentTimeMillis()
+                                          if (pct != lastReportPct && (now - lastReportTime >= 80L || pct >= 85)) {
+                                              lastReportTime = now
+                                              lastReportPct = pct
+                                              emitUpdateEvent(
+                                                  "downloading",
+                                                  percent = pct,
+                                                  downloadedBytes = downloaded,
+                                                  totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
+                                                  message = "Mengunduh paket pembaruan ringan..."
+                                              )
+                                          }
+                                      }
+                                      output.flush()
+                                  }
+                              }
+
+                              emitUpdateEvent(
+                                  "verifying",
+                                  percent = 90,
+                                  downloadedBytes = downloaded,
+                                  totalBytes = downloaded,
+                                  message = "Memverifikasi integritas SHA-256..."
+                              )
+                              val actualSha256 = digest.digest().joinToString("") { "%02x".format(it) }
+                              if (!constantTimeEqualsHex(actualSha256, expectedSha256)) {
+                                  throw SecurityException("Verifikasi SHA-256 paket OTA gagal.")
+                              }
+                              if (!hasZipMagic(tmpZip)) {
+                                  throw IllegalStateException("Format arsip OTA tidak valid.")
+                              }
+
+                              emitUpdateEvent(
+                                  "extracting",
+                                  percent = 95,
+                                  downloadedBytes = downloaded,
+                                  totalBytes = downloaded,
+                                  message = "Menerapkan pembaruan instan..."
+                              )
+                              stageDir.mkdirs()
+                              val canonicalStage = stageDir.canonicalPath + File.separator
+                              var fileCount = 0
+                              var entryCount = 0
+                              var totalUncompressed = 0L
+                              var hasJsFile = false
+
+                              ZipInputStream(BufferedInputStream(FileInputStream(tmpZip))).use { zis ->
+                                  val buf = ByteArray(16 * 1024)
+                                  while (true) {
+                                      val entry = zis.nextEntry ?: break
+                                      entryCount++
+                                      if (entryCount > MAX_OTA_FILES * 2) {
+                                          throw SecurityException("Jumlah entri arsip OTA melebihi batas aman.")
+                                      }
+                                      if (entry.isDirectory) {
+                                          zis.closeEntry()
+                                          continue
+                                      }
+                                      val entryName = entry.name.replace('\\', '/').trimStart('/')
+                                      if (entryName.isEmpty() || entryName.contains("..") || entryName.contains(';')) {
+                                          throw SecurityException("Path arsip OTA tidak aman.")
+                                      }
+                                      fileCount++
+                                      if (fileCount > MAX_OTA_FILES) {
+                                          throw SecurityException("Jumlah file OTA melebihi batas aman.")
+                                      }
+                                      val outFile = File(stageDir, entryName)
+                                      if (!outFile.canonicalPath.startsWith(canonicalStage)) {
+                                          throw SecurityException("Zip Slip terdeteksi pada paket OTA.")
+                                      }
+                                      outFile.parentFile?.mkdirs()
+                                      FileOutputStream(outFile).use { fos ->
+                                          while (true) {
+                                              val read = zis.read(buf)
+                                              if (read <= 0) break
+                                              totalUncompressed += read
+                                              if (totalUncompressed > MAX_OTA_UNCOMPRESSED_BYTES) {
+                                                  throw SecurityException("Ukuran ekstraksi OTA melebihi batas aman.")
+                                              }
+                                              fos.write(buf, 0, read)
+                                          }
+                                          fos.flush()
+                                      }
+                                      if (entryName.endsWith(".js", ignoreCase = true)) {
+                                          hasJsFile = true
+                                      }
+                                      zis.closeEntry()
+                                  }
+                              }
+
+                              if (!File(stageDir, "index.html").isFile || !hasJsFile) {
+                                  throw IllegalStateException("Paket OTA tidak lengkap (index.html/JS hilang).")
+                              }
+
+                              val prevDirName: String
+                              synchronized(otaLock) {
+                                  prevDirName = try {
+                                      val mf = otaActiveMetaFile()
+                                      if (mf.isFile) JSONObject(mf.readText(Charsets.UTF_8)).optString("dir", "") else ""
+                                  } catch (_: Exception) {
+                                      ""
+                                  }
+                                  // Direktori immutable v_<version>_<sha8>: jangan hapus direktori aktif sebelum atomic swap!
+                                  if (!finalDir.exists()) {
+                                      if (!stageDir.renameTo(finalDir)) {
+                                          throw IllegalStateException("Gagal memindahkan paket OTA secara atomik.")
+                                      }
+                                  } else {
+                                      stageDir.deleteRecursively()
+                                  }
+                                  val meta = JSONObject().apply {
+                                      put("version", targetVersion)
+                                      put("nativeVersion", getInstalledNativeVersion())
+                                      put("dir", finalDirName)
+                                      put("sha256", actualSha256)
+                                      put("pendingVerify", true)
+                                      put("bootAttempts", 0)
+                                  }
+                                  writeFileAtomically(otaActiveMetaFile(), meta.toString())
+                              }
+
+                              emitUpdateEvent(
+                                  "reloading",
+                                  percent = 100,
+                                  downloadedBytes = downloaded,
+                                  totalBytes = downloaded,
+                                  message = "Pembaruan selesai! Memuat ulang SiWowok..."
+                              )
+                              Handler(Looper.getMainLooper()).postDelayed({
+                                  val wv = mainWebView ?: findWebView(findViewById(android.R.id.content))
+                                  if (wv != null) {
+                                      // Lepas Service Worker & CacheStorage lama agar tidak mem-bypass OtaWebViewClient
+                                      wv.evaluateJavascript(
+                                          "(function(){try{if('serviceWorker' in navigator){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){r.unregister();});});}if('caches' in window){caches.keys().then(function(ks){ks.forEach(function(k){caches.delete(k);});});}}catch(e){}})();",
+                                          null
+                                      )
+                                      wv.clearCache(true)
+                                      wv.loadUrl(OTA_ORIGIN_URL)
+                                  }
+                              }, 250L)
+                              // Bersihkan versi OTA lama setelah jeda agar request in-flight tidak terkena FileNotFoundException
+                              Handler(Looper.getMainLooper()).postDelayed({
+                                  synchronized(otaLock) {
+                                      otaRoot.listFiles()?.forEach { child ->
+                                          if (child.isDirectory && child.name.startsWith("v_") &&
+                                              child.name != finalDirName && child.name != prevDirName
+                                          ) {
+                                              child.deleteRecursively()
+                                          }
+                                      }
+                                  }
+                              }, 15000L)
+                          } catch (e: Exception) {
+                              try { stageDir.deleteRecursively() } catch (_: Exception) {}
+                              emitUpdateEvent("error", message = "Gagal menerapkan pembaruan instan: " + (e.javaClass.simpleName))
+                          } finally {
+                              try { tmpZip.delete() } catch (_: Exception) {}
+                              try { conn?.disconnect() } catch (_: Exception) {}
+                              isOtaUpdating.set(false)
+                          }
+                      }.start()
+                  }
+
+                  private fun downloadAndInstallApk(startUrl: String) {
+                      if (!isDownloading.compareAndSet(false, true)) {
+                          return
+                      }
+                      Thread {
                           var conn: HttpURLConnection? = null
                           val updatesDir = File(cacheDir, "updates")
                           updatesDir.mkdirs()
                           val tmpFile = File(updatesDir, "siwowok-update.apk.tmp")
                           val finalFile = File(updatesDir, "siwowok-update.apk")
-                          try {{
+                          try {
                               emitUpdateEvent("downloading", percent = 0, message = "Menghubungkan ke server rilis...")
                               var currentUrl = startUrl
                               var redirectCount = 0
                               var responseCode: Int
 
-                              while (true) {{
-                                  if (!isAllowedDownloadUrl(currentUrl)) {{
+                              while (true) {
+                                  if (!isAllowedDownloadUrl(currentUrl)) {
                                       throw SecurityException("Domain unduhan tidak diizinkan.")
-                                  }}
-                                  conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {{
+                                  }
+                                  conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                                       instanceFollowRedirects = false
                                       connectTimeout = 12000
                                       readTimeout = 20000
                                       setRequestProperty("User-Agent", "SiWowok-Android-Updater/1.0")
-                                  }}
+                                  }
                                   responseCode = conn.responseCode
-                                  if (responseCode in 301..303 || responseCode == 307 || responseCode == 308) {{
+                                  if (responseCode in 301..303 || responseCode == 307 || responseCode == 308) {
                                       redirectCount++
-                                      if (redirectCount > MAX_REDIRECTS) {{
+                                      if (redirectCount > MAX_REDIRECTS) {
                                           throw IllegalStateException("Terlalu banyak pengalihan URL.")
-                                      }}
+                                      }
                                       val nextLoc = conn.getHeaderField("Location")
                                           ?: throw IllegalStateException("Header redirect kosong.")
                                       val resolved = URL(URL(currentUrl), nextLoc).toString()
                                       conn.disconnect()
                                       currentUrl = resolved
                                       continue
-                                  }}
+                                  }
                                   break
-                              }}
+                              }
 
-                              if (responseCode !in 200..299) {{
+                              if (responseCode !in 200..299) {
                                   throw IllegalStateException("Server mengembalikan status HTTP " + responseCode)
-                              }}
+                              }
 
                               val activeConn = conn ?: throw IllegalStateException("Koneksi gagal.")
                               val totalBytes = activeConn.contentLengthLong
-                              if (totalBytes > MAX_APK_BYTES) {{
+                              if (totalBytes > MAX_APK_BYTES) {
                                   throw IllegalStateException("Ukuran file pembaruan melebihi batas aman.")
-                              }}
+                              }
 
                               if (tmpFile.exists()) tmpFile.delete()
                               var downloaded = 0L
                               var lastReportTime = 0L
                               var lastReportPct = -1
 
-                              activeConn.inputStream.use {{ input ->
-                                  FileOutputStream(tmpFile).use {{ output ->
+                              activeConn.inputStream.use { input ->
+                                  FileOutputStream(tmpFile).use { output ->
                                       val buf = ByteArray(16 * 1024)
-                                      while (true) {{
+                                      while (true) {
                                           val read = input.read(buf)
                                           if (read <= 0) break
                                           downloaded += read
-                                          if (downloaded > MAX_APK_BYTES) {{
+                                          if (downloaded > MAX_APK_BYTES) {
                                               throw IllegalStateException("File pembaruan melebihi 50 MB.")
-                                          }}
+                                          }
                                           output.write(buf, 0, read)
-                                          val pct = if (totalBytes > 0L) {{
+                                          val pct = if (totalBytes > 0L) {
                                               ((downloaded * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                                          }} else {{
+                                          } else {
                                               0
-                                          }}
+                                          }
                                           val now = System.currentTimeMillis()
-                                          if (pct != lastReportPct && (now - lastReportTime >= 120L || pct >= 99)) {{
+                                          if (pct != lastReportPct && (now - lastReportTime >= 120L || pct >= 99)) {
                                               lastReportTime = now
                                               lastReportPct = pct
                                               emitUpdateEvent(
@@ -461,109 +1109,175 @@ jobs:
                                                   totalBytes = if (totalBytes > 0L) totalBytes else downloaded,
                                                   message = "Mengunduh pembaruan di dalam aplikasi..."
                                               )
-                                          }}
-                                      }}
+                                          }
+                                      }
                                       output.flush()
-                                  }}
-                              }}
+                                  }
+                              }
 
-                              if (downloaded < MIN_APK_BYTES || !hasZipMagic(tmpFile)) {{
+                              if (downloaded < MIN_APK_BYTES || !hasZipMagic(tmpFile)) {
                                   tmpFile.delete()
                                   throw IllegalStateException("File APK rusak atau tidak valid.")
-                              }}
+                              }
 
                               if (finalFile.exists()) finalFile.delete()
-                              if (!tmpFile.renameTo(finalFile)) {{
+                              if (!tmpFile.renameTo(finalFile)) {
                                   tmpFile.copyTo(finalFile, overwrite = true)
                                   tmpFile.delete()
-                              }}
+                              }
 
-                              runOnUiThread {{
+                              runOnUiThread {
                                   launchApkInstaller(finalFile)
-                              }}
-                          }} catch (e: Exception) {{
-                              try {{ tmpFile.delete() }} catch (_: Exception) {{}}
-                              emitUpdateEvent("error", message = "Gagal mengunduh pembaruan: " + (e.message ?: "cek koneksi"))
-                          }} finally {{
-                              try {{ conn?.disconnect() }} catch (_: Exception) {{}}
+                              }
+                          } catch (_: Exception) {
+                              try { tmpFile.delete() } catch (_: Exception) {}
+                              emitUpdateEvent("error", message = "Gagal mengunduh pembaruan APK. Cek koneksi lalu coba lagi.")
+                          } finally {
+                              try { conn?.disconnect() } catch (_: Exception) {}
                               isDownloading.set(false)
-                          }}
-                      }}.start()
-                  }}
+                          }
+                      }.start()
+                  }
 
-                  inner class NativeBridge {{
+                  inner class NativeBridge {
                       @JavascriptInterface
-                      fun openExternalUrl(url: String) {{
+                      fun openExternalUrl(url: String) {
                           val clean = url.trim()
                           if (!clean.startsWith(ALLOWED_START_PREFIX)) return
-                          runOnUiThread {{
-                              try {{
+                          runOnUiThread {
+                              try {
                                   val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean))
                                   intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                   startActivity(intent)
-                              }} catch (_: Exception) {{
-                              }}
-                          }}
-                      }}
+                              } catch (_: Exception) {
+                              }
+                          }
+                      }
 
                       @JavascriptInterface
                       fun supportsInAppUpdate(): Boolean = true
 
                       @JavascriptInterface
-                      fun startInAppUpdate(url: String) {{
+                      fun supportsOtaUpdate(): Boolean = otaClientInstalled
+
+                      @JavascriptInterface
+                      fun getNativeVersion(): String = getInstalledNativeVersion()
+
+                      @JavascriptInterface
+                      fun getActiveOtaVersion(): String = readActiveOtaVersion()
+
+                      @JavascriptInterface
+                      fun confirmOtaLoaded() {
+                          confirmOtaHealthy()
+                      }
+
+                      @JavascriptInterface
+                      fun applyOtaUpdate(bundleUrl: String, expectedSha256: String, version: String) {
+                          if (!otaClientInstalled) {
+                              emitUpdateEvent("error", message = "Perangkat ini belum mendukung OTA instan.")
+                              return
+                          }
+                          val cleanUrl = bundleUrl.trim()
+                          val cleanSha = expectedSha256.trim()
+                          val cleanVer = version.trim().removePrefix("v").removePrefix("V")
+                          if (ALLOWED_OTA_START_PREFIXES.none { cleanUrl.startsWith(it) }) {
+                              emitUpdateEvent("error", message = "URL paket OTA tidak resmi.")
+                              return
+                          }
+                          if (!SHA256_REGEX.matches(cleanSha)) {
+                              emitUpdateEvent("error", message = "Checksum SHA-256 OTA tidak valid.")
+                              return
+                          }
+                          if (!VERSION_REGEX.matches(cleanVer)) {
+                              emitUpdateEvent("error", message = "Format versi OTA tidak valid.")
+                              return
+                          }
+                          val cmpNative = compareSemver(cleanVer, getInstalledNativeVersion())
+                          if (cmpNative == null || cmpNative <= 0) {
+                              emitUpdateEvent("error", message = "Versi OTA tidak lebih baru dari aplikasi saat ini.")
+                              return
+                          }
+                          val activeVer = readActiveOtaVersion()
+                          if (activeVer.isNotEmpty()) {
+                              val cmpActive = compareSemver(cleanVer, activeVer)
+                              if (cmpActive == null || cmpActive <= 0) {
+                                  emitUpdateEvent("error", message = "Downgrade versi OTA tidak diizinkan.")
+                                  return
+                              }
+                          }
+                          downloadAndApplyOta(cleanUrl, cleanSha, cleanVer)
+                      }
+
+                      @JavascriptInterface
+                      fun startInAppUpdate(url: String) {
                           val clean = url.trim()
-                          if (!clean.startsWith(ALLOWED_START_PREFIX)) {{
+                          if (!clean.startsWith(ALLOWED_START_PREFIX)) {
                               emitUpdateEvent("error", message = "URL pembaruan tidak resmi.")
                               return
-                          }}
+                          }
                           downloadAndInstallApk(clean)
-                      }}
-                  }}
+                      }
+                  }
 
-                  private fun findWebView(view: View?): WebView? {{
+                  private fun findWebView(view: View?): WebView? {
                       if (view is WebView) return view
-                      if (view is ViewGroup) {{
-                          for (i in 0 until view.childCount) {{
+                      if (view is ViewGroup) {
+                          for (i in 0 until view.childCount) {
                               val found = findWebView(view.getChildAt(i))
                               if (found != null) return found
-                          }}
-                      }}
+                          }
+                      }
                       return null
-                  }}
+                  }
 
-                  private fun attachNativeBridge(wv: WebView) {{
+                  private fun attachNativeBridge(wv: WebView) {
                       mainWebView = wv
-                      if (!bridgeAttached) {{
+                      if (!bridgeAttached) {
                           bridgeAttached = true
                           wv.addJavascriptInterface(NativeBridge(), "SiWowokNative")
-                      }}
-                  }}
+                      }
+                  }
 
-                  private fun pushSafeAreaInsets() {{
+                  private fun pushSafeAreaInsets() {
                       val root: View? = findViewById(android.R.id.content)
                       val wv = mainWebView ?: findWebView(root) ?: return
                       attachNativeBridge(wv)
                       val js = "document.documentElement.style.setProperty('--android-safe-top','" + topInsetDp + "px');" +
                           "document.documentElement.style.setProperty('--android-safe-bottom','" + bottomInsetDp + "px');"
-                      wv.post {{
+                      wv.post {
                           wv.evaluateJavascript(js, null)
-                      }}
-                  }}
+                      }
+                  }
 
-                  override fun onWebViewCreate(webView: WebView) {{
+                  override fun onWebViewCreate(webView: WebView) {
                       super.onWebViewCreate(webView)
                       // Attach SiWowokNative BEFORE the initial HTML/JS loads so cold start always sees it
                       attachNativeBridge(webView)
                       pushSafeAreaInsets()
-                  }}
+                  }
 
-                  override fun onCreate(savedInstanceState: Bundle?) {{
+                  override fun setContentView(view: View?) {
+                      super.setContentView(view)
+                      val wv = findWebView(view) ?: return
+                      attachNativeBridge(wv)
+                      if (!otaClientInstalled && WebViewFeature.isFeatureSupported(WebViewFeature.GET_WEB_VIEW_CLIENT)) {
+                          try {
+                              val existing = WebViewCompat.getWebViewClient(wv)
+                              wv.webViewClient = OtaWebViewClient(existing)
+                              otaClientInstalled = true
+                          } catch (_: Exception) {
+                              otaClientInstalled = false
+                          }
+                      }
+                  }
+
+                  override fun onCreate(savedInstanceState: Bundle?) {
                       enableEdgeToEdge()
                       super.onCreate(savedInstanceState)
 
                       val rootView = findViewById<View>(android.R.id.content)
                       val density = resources.displayMetrics.density.coerceAtLeast(1f)
-                      ViewCompat.setOnApplyWindowInsetsListener(rootView) {{ _, insets ->
+                      ViewCompat.setOnApplyWindowInsetsListener(rootView) { _, insets ->
                           val bars = insets.getInsets(
                               WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
                           )
@@ -571,22 +1285,22 @@ jobs:
                           bottomInsetDp = (bars.bottom / density).toInt()
                           pushSafeAreaInsets()
                           insets
-                      }}
+                      }
 
                       val handler = Handler(Looper.getMainLooper())
-                      handler.postDelayed({{ pushSafeAreaInsets() }}, 400L)
-                      handler.postDelayed({{ pushSafeAreaInsets() }}, 1200L)
-                  }}
+                      handler.postDelayed({ pushSafeAreaInsets() }, 400L)
+                      handler.postDelayed({ pushSafeAreaInsets() }, 1200L)
+                  }
 
-                  override fun onResume() {{
+                  override fun onResume() {
                       super.onResume()
                       val file = pendingInstallFile
-                      if (file != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {{
+                      if (file != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
                           launchApkInstaller(file)
-                      }}
-                  }}
-              }}
-          """)
+                      }
+                  }
+              }
+          """).replace("__PKG_NAME__", pkg_name)
           main_act.write_text(kotlin_src, encoding="utf-8")
           print(f"=== Patched {main_act} ===")
           print(main_act.read_text(encoding="utf-8"))
@@ -620,27 +1334,49 @@ jobs:
           fi
           echo "Found raw APK: $RAW_APK"
 
-          if [[ -n "$KEYSTORE_B64" ]]; then
-            echo "$KEYSTORE_B64" | base64 -d > release.keystore
-            KS_PASS="${KEYSTORE_PASS}"
-            ALIAS="${KEY_ALIAS:-siwowok}"
-            K_PASS="${KEY_PASS:-$KS_PASS}"
+          trap 'rm -f aligned.apk release.keystore' EXIT
+
+          HAS_B64=0; [[ -n "${KEYSTORE_B64//[[:space:]]/}" ]] && HAS_B64=1
+          HAS_KP=0; [[ -n "${KEYSTORE_PASS}" ]] && HAS_KP=1
+          HAS_AL=0; [[ -n "${KEY_ALIAS}" ]] && HAS_AL=1
+          HAS_PW=0; [[ -n "${KEY_PASS}" ]] && HAS_PW=1
+          TOTAL_SECRETS=$((HAS_B64 + HAS_KP + HAS_AL + HAS_PW))
+
+          if [[ "$TOTAL_SECRETS" -eq 4 ]]; then
+            echo "$KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > release.keystore
+            export SIGN_KS_PASS="$KEYSTORE_PASS"
+            ALIAS="$KEY_ALIAS"
+            export SIGN_KEY_PASS="$KEY_PASS"
+            echo "Using permanent release keystore secret (alias=$ALIAS)."
+          elif [[ "$TOTAL_SECRETS" -gt 0 ]]; then
+            echo "ERROR: Konfigurasi GitHub Secrets keystore tidak lengkap (hanya $TOTAL_SECRETS/4 diset). Wajib lengkap: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD."
+            exit 1
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            echo "ERROR: Rilis tag ${GITHUB_REF} WAJIB menggunakan 4 GitHub Secrets keystore permanen:"
+            echo "  - ANDROID_KEYSTORE_BASE64"
+            echo "  - ANDROID_KEYSTORE_PASSWORD"
+            echo "  - ANDROID_KEY_ALIAS"
+            echo "  - ANDROID_KEY_PASSWORD"
+            echo "Pembuatan keystore acak otomatis dimatikan untuk mencegah 'package conflicts with an existing package'!"
+            exit 1
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret configured; generating signing keystore for standalone release APK."
-            KS_PASS="siwowok-release-2026"
-            ALIAS="siwowok"
-            K_PASS="$KS_PASS"
+            echo "No ANDROID_KEYSTORE_BASE64 secret configured on non-tag workflow_dispatch; generating ephemeral test keystore."
+            EPHEMERAL_PASS="$(openssl rand -base64 24)"
+            export SIGN_KS_PASS="$EPHEMERAL_PASS"
+            export SIGN_KEY_PASS="$EPHEMERAL_PASS"
+            ALIAS="siwowok-temp"
             keytool -genkeypair -v -keystore release.keystore -alias "$ALIAS" \
               -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -storepass:env SIGN_KS_PASS -keypass:env SIGN_KEY_PASS \
               -dname "CN=SiWowok,O=SiWowok,C=ID"
           fi
 
           zipalign -f -p 4 "$RAW_APK" aligned.apk
           apksigner sign --ks release.keystore --ks-key-alias "$ALIAS" \
-            --ks-pass "pass:$KS_PASS" --key-pass "pass:$K_PASS" \
+            --ks-pass env:SIGN_KS_PASS --key-pass env:SIGN_KEY_PASS \
             --out "$OUT_APK" aligned.apk
-          apksigner verify "$OUT_APK"
+          unset SIGN_KS_PASS SIGN_KEY_PASS EPHEMERAL_PASS
+          apksigner verify --print-certs "$OUT_APK"
 
           echo "=== Verifying compiled AndroidManifest.xml via aapt2 ==="
           XMLTREE=$(aapt2 dump xmltree "$OUT_APK" --file AndroidManifest.xml)
@@ -666,9 +1402,19 @@ jobs:
           import os, zipfile
           with zipfile.ZipFile(os.environ["OUT_APK"], "r") as zf:
               dex_blobs = b"".join(zf.read(n) for n in zf.namelist() if n.endswith(".dex"))
-          for marker in (b"SiWowokNative", b"startInAppUpdate", b"supportsInAppUpdate", b"onWebViewCreate"):
+          for marker in (
+              b"SiWowokNative",
+              b"supportsOtaUpdate",
+              b"applyOtaUpdate",
+              b"confirmOtaLoaded",
+              b"OtaWebViewClient",
+              b"setContentView",
+              b"onWebViewCreate",
+              b"startInAppUpdate",
+              b"supportsInAppUpdate",
+          ):
               assert marker in dex_blobs, f"Missing {marker!r} in compiled APK classes.dex!"
-          print("Verified DEX markers: SiWowokNative, startInAppUpdate, supportsInAppUpdate, onWebViewCreate")
+          print("Verified DEX markers: SiWowokNative, supportsOtaUpdate, applyOtaUpdate, confirmOtaLoaded, OtaWebViewClient, setContentView, onWebViewCreate, startInAppUpdate, supportsInAppUpdate")
           PY
 
           rm -f aligned.apk release.keystore
@@ -693,10 +1439,10 @@ jobs:
             Rilis resmi **SiWowok ${{ github.ref_name }}** — Asisten Dompet & Keuangan Pintar (Web, WhatsApp AI & Android APK).
 
             ### Pembaruan Utama
-            - **In-App Native Self-Updater** — unduh & pasang pembaruan langsung di dalam aplikasi (progress bar live + popup *Update* native Android tanpa buka Chrome).
-            - **AI Wowok lebih pintar** — paham konfirmasi santai (`ya`/`yas`/`yaa`/`sip`/`udah cukup`), Bank BSI & seluruh bank/e-wallet Indonesia, anti-duplikasi koreksi draft, dan menguasai semua fitur aplikasi SiWowok.
-            - **Ultra Hyper Liquid Glass UI + Picker modern** — semua dropdown & tanggal memakai bottom sheet kaca dengan ikon bank/e-wallet asli.
+            - **True In-App OTA Live Update (~155 KB, tanpa install ulang)** — pembaruan tampilan & fitur langsung terunduh, terverifikasi SHA-256, diekstrak ke penyimpanan internal, dan dimuat ulang otomatis di dalam aplikasi dalam hitungan detik tanpa dialog install Android.
+            - **Keystore Permanen & Verifikasi Ketat** — build tag rilis wajib ditandatangani dengan keystore permanen sehingga tidak ada lagi error *package conflicts with an existing package*.
+            - **AI Wowok lebih pintar & Ultra Hyper Liquid Glass UI** — paham konfirmasi santai, Bank BSI & seluruh bank/e-wallet Indonesia, anti-duplikasi koreksi draft, dan picker kaca modern.
 
             ### Unduhan Android
-            - **`${{ env.SIGNED_APK }}`** — APK ARM64 (*signed*), ringan & aman, siap memperbarui versi sebelumnya tanpa hapus data.
+            - **`${{ env.SIGNED_APK }}`** — APK ARM64 (*signed* permanen), ringan & aman.
           files: ${{ env.SIGNED_APK }}
