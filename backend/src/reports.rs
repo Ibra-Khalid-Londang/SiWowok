@@ -25,7 +25,9 @@ use crate::{
 const REPO_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/Ibra-Khalid-Londang/SiWowok/releases/latest";
 const RELEASES_PAGE_URL: &str = "https://github.com/Ibra-Khalid-Londang/SiWowok/releases";
-const VERSION_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const ALLOWED_RELEASE_PREFIX: &str = "https://github.com/Ibra-Khalid-Londang/SiWowok/";
+const VERSION_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
+const VERSION_FRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonthlyTrendPoint {
@@ -85,8 +87,38 @@ pub struct AppVersionInfo {
     pub release_url: String,
     pub apk_url: Option<String>,
     pub apk_name: Option<String>,
+    pub apk_size_bytes: Option<u64>,
+    pub apk_size_label: Option<String>,
+    pub release_notes: Option<String>,
+    pub highlights: Vec<String>,
+    pub mandatory: bool,
     pub published_at: Option<String>,
     pub cached: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VersionQuery {
+    pub fresh: Option<String>,
+}
+
+fn is_fresh_requested(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    )
+}
+
+fn github_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .user_agent("SiWowok-Core-Server/1.0")
+            .build()
+            .expect("Gagal membangun HTTP client GitHub")
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -607,6 +639,48 @@ fn version_cache() -> &'static Mutex<Option<(Instant, AppVersionInfo)>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+pub fn format_apk_size_mb(bytes: u64) -> String {
+    let mb = (bytes as f64) / (1024.0 * 1024.0);
+    if mb < 0.1 {
+        "< 0.1 MB".to_string()
+    } else {
+        format!("{:.1} MB", mb)
+    }
+}
+
+pub fn parse_release_highlights(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        let cleaned = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+            .map(str::trim);
+        if let Some(item) = cleaned {
+            let plain = item.replace("**", "").replace('`', "").trim().to_string();
+            if !plain.is_empty() && plain.chars().count() <= 140 {
+                out.push(plain);
+                if out.len() >= 4 {
+                    break;
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return default_release_highlights();
+    }
+    out
+}
+
+fn default_release_highlights() -> Vec<String> {
+    vec![
+        "Peningkatan kecerdasan AI Wowok & pemahaman konteks aplikasi".into(),
+        "Tampilan Ultra Hyper Liquid Glass & animasi halus lintas layar".into(),
+        "Perbaikan bug, stabilitas sinkronisasi, dan keamanan terbaru".into(),
+    ]
+}
+
 fn fallback_version_info() -> AppVersionInfo {
     let ver = env!("CARGO_PKG_VERSION").to_string();
     AppVersionInfo {
@@ -616,21 +690,32 @@ fn fallback_version_info() -> AppVersionInfo {
         release_url: RELEASES_PAGE_URL.to_string(),
         apk_url: None,
         apk_name: None,
+        apk_size_bytes: None,
+        apk_size_label: Some("~6 MB".to_string()),
+        release_notes: None,
+        highlights: default_release_highlights(),
+        mandatory: false,
         published_at: None,
         cached: false,
     }
 }
 
-/// GET /api/app/version
-/// Mengecek rilis terbaru dari GitHub Releases dengan cache memori 15 menit
-/// agar APK bisa menampilkan notifikasi update tanpa terkena rate-limit GitHub.
-pub async fn get_app_version() -> Json<Value> {
+/// GET /api/app/version?fresh=true (atau ?fresh=1)
+/// Mengecek rilis terbaru dari GitHub Releases dengan cache memori 3 menit + cooldown 60 detik
+/// agar manual check tetap responsif tanpa menghabiskan kuota GitHub API.
+pub async fn get_app_version(Query(q): Query<VersionQuery>) -> Json<Value> {
+    let bypass_cache = is_fresh_requested(q.fresh.as_deref());
     if let Ok(guard) = version_cache().lock() {
         if let Some((ts, ref info)) = *guard {
-            if ts.elapsed() < VERSION_CACHE_TTL {
+            let elapsed = ts.elapsed();
+            let can_serve_cache =
+                (!bypass_cache && elapsed < VERSION_CACHE_TTL) || elapsed < VERSION_FRESH_COOLDOWN;
+            if can_serve_cache {
                 let mut cloned = info.clone();
                 cloned.cached = true;
-                return Json(serde_json::to_value(cloned).unwrap_or_else(|_| json!({ "ok": true })));
+                return Json(
+                    serde_json::to_value(cloned).unwrap_or_else(|_| json!({ "ok": true })),
+                );
             }
         }
     }
@@ -650,13 +735,11 @@ pub async fn get_app_version() -> Json<Value> {
 }
 
 async fn fetch_latest_github_release() -> Option<AppVersionInfo> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .user_agent("SiWowok-Core-Server/1.0")
-        .build()
+    let resp = github_http_client()
+        .get(REPO_LATEST_RELEASE_URL)
+        .send()
+        .await
         .ok()?;
-
-    let resp = client.get(REPO_LATEST_RELEASE_URL).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -667,28 +750,48 @@ async fn fetch_latest_github_release() -> Option<AppVersionInfo> {
     let release_url = body
         .get("html_url")
         .and_then(Value::as_str)
+        .filter(|u| u.starts_with(ALLOWED_RELEASE_PREFIX))
         .unwrap_or(RELEASES_PAGE_URL)
         .to_string();
     let published_at = body
         .get("published_at")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let raw_notes = body
+        .get("body")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let highlights = raw_notes
+        .as_deref()
+        .map(parse_release_highlights)
+        .unwrap_or_else(default_release_highlights);
 
     let mut apk_url = None;
     let mut apk_name = None;
+    let mut apk_size_bytes = None;
+    let mut apk_size_label = None;
     if let Some(assets) = body.get("assets").and_then(Value::as_array) {
         for asset in assets {
             let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
             if name.to_lowercase().ends_with(".apk") {
                 if let Some(dl) = asset.get("browser_download_url").and_then(Value::as_str) {
-                    if dl.starts_with("https://github.com/Ibra-Khalid-Londang/SiWowok/") {
+                    if dl.starts_with(ALLOWED_RELEASE_PREFIX) {
                         apk_url = Some(dl.to_string());
                         apk_name = Some(name.to_string());
+                        if let Some(sz) = asset.get("size").and_then(Value::as_u64) {
+                            apk_size_bytes = Some(sz);
+                            apk_size_label = Some(format_apk_size_mb(sz));
+                        }
                         break;
                     }
                 }
             }
         }
+    }
+
+    if apk_size_label.is_none() {
+        apk_size_label = Some("~6 MB".to_string());
     }
 
     Some(AppVersionInfo {
@@ -698,6 +801,11 @@ async fn fetch_latest_github_release() -> Option<AppVersionInfo> {
         release_url,
         apk_url,
         apk_name,
+        apk_size_bytes,
+        apk_size_label,
+        release_notes: raw_notes,
+        highlights,
+        mandatory: true,
         published_at,
         cached: false,
     })
