@@ -78,9 +78,9 @@ pub fn format_ota_size(bytes: u64) -> String {
 
 fn default_ota_highlights() -> Vec<String> {
     vec![
-        "Pembaruan instan OTA di dalam aplikasi tanpa install ulang APK".into(),
-        "Peningkatan kecerdasan AI Wowok & pemahaman konteks aplikasi".into(),
-        "Tampilan Ultra Hyper Liquid Glass & perbaikan stabilitas terbaru".into(),
+        "Performa super ringan 60fps — hapus blur ganda, SVG grain berat & animasi filter yang bikin lag".into(),
+        "Pindah tab, buka Profil Saya & scroll transaksi jauh lebih responsif dengan memoize React & GPU compositor".into(),
+        "Paket update OTA makin ramping (~160 KB), langsung aktif di dalam aplikasi tanpa install ulang".into(),
     ]
 }
 

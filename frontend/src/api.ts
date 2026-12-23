@@ -488,7 +488,7 @@ export async function uploadReceiptToWowok(file: File, caption: string) {
   });
 }
 
-export const APP_VERSION = "1.0.12";
+export const APP_VERSION = "1.0.13";
 
 export interface OtaManifestInfo {
   ok: boolean;

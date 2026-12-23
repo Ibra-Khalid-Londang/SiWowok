@@ -140,6 +140,7 @@ pub struct ExportCsvQuery {
     pub wallet_id: Option<String>,
 }
 
+#[allow(dead_code)]
 fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     let core = trimmed.split(['-', '+']).next()?.trim();
@@ -151,6 +152,7 @@ fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// Membandingkan dua string semver (`1.0.2` vs `v1.0.3`).
+#[allow(dead_code)]
 pub fn compare_semver(current: &str, latest: &str) -> Ordering {
     match (parse_semver_tuple(current), parse_semver_tuple(latest)) {
         (Some(a), Some(b)) => a.cmp(&b),
@@ -159,6 +161,7 @@ pub fn compare_semver(current: &str, latest: &str) -> Ordering {
 }
 
 /// Mengembalikan `true` jika `latest` lebih baru dari `current`.
+#[allow(dead_code)]
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
     compare_semver(current, latest) == Ordering::Less
 }

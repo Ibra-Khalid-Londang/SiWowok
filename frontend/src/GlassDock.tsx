@@ -39,7 +39,7 @@ function buildNotchPath(width: number, activeIdx: number): { path: string; cx: n
   return { path, cx };
 }
 
-export function GlassDock<T extends string>({
+function GlassDockInner<T extends string>({
   activeTab,
   onSelect,
   items,
@@ -123,10 +123,10 @@ export function GlassDock<T extends string>({
           />
         </svg>
 
-        {/* Layer 3: Floating illuminated Liquid Glass orb with specular arc */}
+        {/* Layer 3: Floating illuminated Liquid Glass orb with GPU transform glide */}
         <div
           className="glass-dock-orb absolute top-[-4px] w-[46px] h-[46px] rounded-full flex items-center justify-center pointer-events-none overflow-hidden"
-          style={{ left: `${cx}px` }}
+          style={{ transform: `translate3d(${cx}px, 0, 0) translateX(-50%)` }}
           aria-hidden="true"
         >
           <span className="absolute top-[2px] inset-x-[6px] h-[15px] rounded-full bg-gradient-to-b from-white/55 to-transparent pointer-events-none" />
@@ -180,3 +180,5 @@ export function GlassDock<T extends string>({
     </nav>
   );
 }
+
+export const GlassDock = React.memo(GlassDockInner) as typeof GlassDockInner;

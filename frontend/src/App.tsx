@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftRight,
   ArrowUpRight,
@@ -429,7 +429,16 @@ function renderFormattedText(text: string) {
 export default function App() {
   const [token, setToken] = useState<string | null>(() => getSavedToken());
   const [user, setUser] = useState<UserProfile | null>(() => getSavedUser());
-  const [activeTab, setActiveTab] = useState<ActiveTab>("dashboard");
+  const [activeTab, setActiveTabRaw] = useState<ActiveTab>("dashboard");
+  const activeTabRef = useRef<ActiveTab>("dashboard");
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+  const setActiveTab = useCallback((next: ActiveTab) => {
+    startTransition(() => {
+      setActiveTabRaw(next);
+    });
+  }, []);
 
   // Dark Mode Default (Titanium Obsidian Smoked Glass; tersimpan di localStorage)
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -742,16 +751,25 @@ export default function App() {
     }
   }, [reloadLocalData]);
 
+  const chatLoadedRef = useRef(false);
+  const chatInFlightRef = useRef(false);
+
   const loadChat = useCallback(async () => {
-    if (!getSavedToken() || !navigator.onLine) return;
+    const reqToken = getSavedToken();
+    if (!reqToken || !navigator.onLine || chatInFlightRef.current) return;
+    chatInFlightRef.current = true;
     try {
       const hist = await fetchChatHistory(undefined, 40);
+      if (getSavedToken() !== reqToken) return;
+      chatLoadedRef.current = true;
       setChatMessages(hist.messages);
       setHasMoreChat(Boolean(hist.has_more));
       setQuickActions(hist.quick_actions);
       setGeminiConfigured(hist.gemini_configured);
     } catch {
       // Abaikan jika tiba-tiba offline
+    } finally {
+      chatInFlightRef.current = false;
     }
   }, []);
 
@@ -779,14 +797,20 @@ export default function App() {
   useEffect(() => {
     if (token) {
       reloadLocalData().then(() => triggerSync());
-      loadChat();
       fetchSyncVersion().then((v) => {
         if (v !== null) lastVersionRef.current = v;
       });
     }
-  }, [token, reloadLocalData, triggerSync, loadChat]);
+  }, [token, reloadLocalData, triggerSync]);
 
-  // Real-Time Auto-Sync Polling (tiap 3 detik saat online & tab aktif)
+  // Muat chat secara lazy saat tab chat dibuka atau ada data baru dari WA
+  useEffect(() => {
+    if (token && isOnline && activeTab === "chat" && !chatLoadedRef.current) {
+      void loadChat();
+    }
+  }, [token, isOnline, activeTab, loadChat]);
+
+  // Real-Time Auto-Sync Polling (tiap 6 detik saat online & layar aktif; chat hanya di-refresh saat di tab chat)
   useEffect(() => {
     if (!token || !isOnline) return;
     const intervalId = window.setInterval(async () => {
@@ -800,9 +824,13 @@ export default function App() {
       if (ver !== lastVersionRef.current) {
         lastVersionRef.current = ver;
         await triggerSync();
-        await loadChat();
+        if (activeTabRef.current === "chat") {
+          await loadChat();
+        } else {
+          chatLoadedRef.current = false;
+        }
       }
-    }, 3000);
+    }, 6000);
     return () => window.clearInterval(intervalId);
   }, [token, isOnline, triggerSync, loadChat]);
 
@@ -810,7 +838,11 @@ export default function App() {
     const handleOnline = () => {
       setIsOnline(true);
       triggerSync();
-      loadChat();
+      if (activeTabRef.current === "chat") {
+        void loadChat();
+      } else {
+        chatLoadedRef.current = false;
+      }
     };
     const handleOffline = () => {
       setIsOnline(false);
@@ -825,7 +857,11 @@ export default function App() {
 
   useEffect(() => {
     if (activeTab === "chat" && chatListRef.current) {
-      chatListRef.current.scrollTop = chatListRef.current.scrollHeight;
+      const el = chatListRef.current;
+      const raf = window.requestAnimationFrame(() => {
+        el.scrollTop = el.scrollHeight;
+      });
+      return () => window.cancelAnimationFrame(raf);
     }
   }, [chatMessages, chatLoading, activeTab]);
 
@@ -897,6 +933,7 @@ export default function App() {
     setCategories([]);
     setTransactions([]);
     setChatMessages([]);
+    chatLoadedRef.current = false;
     lastVersionRef.current = null;
   };
 
@@ -991,6 +1028,59 @@ export default function App() {
   const displayedTransactions = useMemo(
     () => filteredTransactions.slice(0, visibleTxLimit),
     [filteredTransactions, visibleTxLimit]
+  );
+
+  const expenseCategories = useMemo(
+    () => categories.filter((c) => c.kind === "EXPENSE"),
+    [categories]
+  );
+  const incomeCategories = useMemo(
+    () => categories.filter((c) => c.kind === "INCOME"),
+    [categories]
+  );
+
+  // Urutkan dompet: dompet utama di posisi pertama, lalu filter tipe & Show More/Hide
+  const sortedWallets = useMemo(() => {
+    const defId = user?.default_wallet_id;
+    return [...wallets].sort((a, b) => {
+      const aDef = defId === a.id ? -1 : 0;
+      const bDef = defId === b.id ? -1 : 0;
+      return aDef - bDef;
+    });
+  }, [wallets, user?.default_wallet_id]);
+
+  const filteredWallets = useMemo(
+    () =>
+      sortedWallets.filter(
+        (w) => walletTypeFilter === "ALL" || w.wallet_type === walletTypeFilter
+      ),
+    [sortedWallets, walletTypeFilter]
+  );
+  const shownWallets = useMemo(
+    () => (walletsExpanded ? filteredWallets : filteredWallets.slice(0, 4)),
+    [walletsExpanded, filteredWallets]
+  );
+  const hiddenWalletCount = Math.max(0, filteredWallets.length - 4);
+  const { bankWalletCount, ewalletCount, cashWalletCount } = useMemo(() => {
+    let bank = 0;
+    let ew = 0;
+    let cash = 0;
+    for (const w of wallets) {
+      if (w.wallet_type === "BANK") bank++;
+      else if (w.wallet_type === "EWALLET") ew++;
+      else if (w.wallet_type === "CASH") cash++;
+    }
+    return { bankWalletCount: bank, ewalletCount: ew, cashWalletCount: cash };
+  }, [wallets]);
+
+  const dockItems = useMemo(
+    () => [
+      { key: "dashboard" as ActiveTab, label: "Beranda", icon: <WalletIcon className="w-5 h-5" /> },
+      { key: "chat" as ActiveTab, label: "Wowok AI", icon: <MessageSquareText className="w-5 h-5" /> },
+      { key: "transactions" as ActiveTab, label: "Riwayat", icon: <History className="w-5 h-5" /> },
+      { key: "export" as ActiveTab, label: "Laporan", icon: <Download className="w-5 h-5" /> },
+    ],
+    []
   );
 
   // Buka modal tambah/edit transaksi manual
@@ -1474,7 +1564,7 @@ export default function App() {
           paddingTop: "calc(var(--safe-top) + 16px)",
           paddingBottom: "calc(var(--safe-bottom) + 16px)",
         }}
-        className="fixed inset-0 z-[110] bg-slate-950/65 backdrop-blur-xl flex items-center justify-center px-4 liquid-backdrop-enter"
+        className="fixed inset-0 z-[110] bg-slate-950/65 flex items-center justify-center px-4 liquid-backdrop-enter"
         role="presentation"
       >
         <div
@@ -1723,7 +1813,6 @@ export default function App() {
     return (
       <div className="min-h-dvh relative flex items-center justify-center p-5">
         <div className="glass-ambient-bg" aria-hidden="true" />
-        <div className="glass-grain-layer" aria-hidden="true" />
         {renderMandatoryUpdateModal()}
 
         <div
@@ -1898,37 +1987,11 @@ export default function App() {
     );
   }
 
-  const expenseCategories = categories.filter((c) => c.kind === "EXPENSE");
-  const incomeCategories = categories.filter((c) => c.kind === "INCOME");
-
-  // Urutkan dompet: dompet utama di posisi pertama, lalu filter tipe & Show More/Hide
-  const sortedWallets = [...wallets].sort((a, b) => {
-    const aDef = user.default_wallet_id === a.id ? -1 : 0;
-    const bDef = user.default_wallet_id === b.id ? -1 : 0;
-    return aDef - bDef;
-  });
-  const filteredWallets = sortedWallets.filter(
-    (w) => walletTypeFilter === "ALL" || w.wallet_type === walletTypeFilter
-  );
-  const shownWallets = walletsExpanded ? filteredWallets : filteredWallets.slice(0, 4);
-  const hiddenWalletCount = Math.max(0, filteredWallets.length - 4);
-  const bankWalletCount = wallets.filter((w) => w.wallet_type === "BANK").length;
-  const ewalletCount = wallets.filter((w) => w.wallet_type === "EWALLET").length;
-  const cashWalletCount = wallets.filter((w) => w.wallet_type === "CASH").length;
-
-  const dockItems = [
-    { key: "dashboard" as ActiveTab, label: "Beranda", icon: <WalletIcon className="w-5 h-5" /> },
-    { key: "chat" as ActiveTab, label: "Wowok AI", icon: <MessageSquareText className="w-5 h-5" /> },
-    { key: "transactions" as ActiveTab, label: "Riwayat", icon: <History className="w-5 h-5" /> },
-    { key: "export" as ActiveTab, label: "Laporan", icon: <Download className="w-5 h-5" /> },
-  ];
-
   // ==================== LAYAR UTAMA: BENTO LIQUID GLASSMORPHISM ====================
   return (
     <div className="min-h-dvh relative text-[#0B0E14] dark:text-[#F4F6FA] flex flex-col pb-28 md:pb-8">
-      {/* Lapisan cahaya optik & film grain tetap di belakang kaca */}
+      {/* Lapisan cahaya optik statis zero-cost di belakang kaca */}
       <div className="glass-ambient-bg" aria-hidden="true" />
-      <div className="glass-grain-layer" aria-hidden="true" />
 
       {/* Top Header Kaca Tipis (Mobile tenang tanpa tombol Logout terbuka) */}
       <header className="glass-header app-header-safe sticky top-0 z-20">
@@ -2006,10 +2069,7 @@ export default function App() {
                 {isSyncing ? (
                   <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                 ) : (
-                  <span className="relative flex h-2 w-2">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
-                  </span>
+                  <span className="inline-flex rounded-full h-2 w-2 bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.7)]" />
                 )}
                 <span className="hidden sm:inline">
                   {pendingSyncCount > 0 ? `Sync (${pendingSyncCount})` : "Live Sync"}
@@ -2349,7 +2409,7 @@ export default function App() {
                       }}
                       onPointerMove={updateGlassGlare}
                       onClick={() => setActiveWalletSheet(w)}
-                      className="tile-reveal min-w-0 glass-press glass-tile glass-glare rounded-2xl p-3 sm:p-4 text-left flex flex-col justify-between gap-2.5 min-h-[88px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 watch-wallet-card"
+                      className="min-w-0 glass-press glass-tile glass-glare rounded-2xl p-3 sm:p-4 text-left flex flex-col justify-between gap-2.5 min-h-[88px] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 watch-wallet-card"
                     >
                       <div className="flex items-center justify-between gap-1.5">
                         <WalletBrandBadge brand={brand} size="sm" />
@@ -2645,7 +2705,7 @@ export default function App() {
                     return (
                       <div
                         key={msg.id}
-                        className={`chat-bubble-in flex ${isUser ? "justify-end" : "justify-start"}`}
+                        className={`flex ${isUser ? "justify-end" : "justify-start"}`}
                       >
                         <div
                           className={`max-w-[85%] sm:max-w-[75%] rounded-2xl px-3.5 py-2.5 text-[13.5px] sm:text-sm leading-relaxed break-words ${
@@ -2881,7 +2941,7 @@ export default function App() {
                     return (
                       <div
                         key={t.id}
-                        className="p-3.5 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3"
+                        className="tx-row-opt p-3.5 sm:px-6 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3"
                       >
                         <div className="flex items-start sm:items-center justify-between gap-2.5 min-w-0 flex-1">
                           <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1">
@@ -3065,7 +3125,7 @@ export default function App() {
         return (
           <div
             onClick={() => setActiveWalletSheet(null)}
-            className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-end md:items-center justify-center p-3 sm:p-4"
+            className="fixed inset-0 bg-slate-950/60 z-40 flex items-end md:items-center justify-center p-3 sm:p-4"
           >
             <div
               onClick={(e) => e.stopPropagation()}
@@ -3172,7 +3232,7 @@ export default function App() {
         <div
           onClick={() => setTxModalOpen(false)}
           style={{ paddingTop: "calc(var(--safe-top) + 12px)", paddingBottom: "calc(var(--safe-bottom) + 12px)" }}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center px-4"
+          className="fixed inset-0 bg-slate-950/60 z-40 flex items-center justify-center px-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -3356,7 +3416,7 @@ export default function App() {
         <div
           onClick={() => setWalletModalOpen(false)}
           style={{ paddingTop: "calc(var(--safe-top) + 12px)", paddingBottom: "calc(var(--safe-bottom) + 12px)" }}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center px-4"
+          className="fixed inset-0 bg-slate-950/60 z-40 flex items-center justify-center px-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -3567,7 +3627,7 @@ export default function App() {
         <div
           onClick={() => setCategoryModalOpen(false)}
           style={{ paddingTop: "calc(var(--safe-top) + 12px)", paddingBottom: "calc(var(--safe-bottom) + 12px)" }}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center px-4"
+          className="fixed inset-0 bg-slate-950/60 z-40 flex items-center justify-center px-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -3735,7 +3795,7 @@ export default function App() {
         <div
           onClick={() => setProfileModalOpen(false)}
           style={{ paddingTop: "calc(var(--safe-top) + 12px)", paddingBottom: "calc(var(--safe-bottom) + 12px)" }}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-40 flex items-center justify-center px-4"
+          className="fixed inset-0 bg-slate-950/60 z-40 flex items-center justify-center px-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -4062,7 +4122,7 @@ export default function App() {
             paddingTop: "calc(var(--safe-top) + 16px)",
             paddingBottom: "calc(var(--safe-bottom) + 16px)",
           }}
-          className="fixed inset-0 bg-black/55 backdrop-blur-sm z-50 flex items-center justify-center px-5"
+          className="fixed inset-0 bg-slate-950/60 z-50 flex items-center justify-center px-5"
         >
           <div
             role="alertdialog"

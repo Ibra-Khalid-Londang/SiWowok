@@ -672,7 +672,7 @@ export function resolveWalletBrand(wallet: {
   return WALLET_BRAND_MAP.get("cash")!;
 }
 
-export function WalletBrandBadge({
+export const WalletBrandBadge = React.memo(function WalletBrandBadge({
   brand,
   size = "md",
   className = "",
@@ -692,20 +692,15 @@ export function WalletBrandBadge({
 
   return (
     <div
-      className={`${sizeClass} relative overflow-hidden shrink-0 flex items-center justify-center shadow-[0_6px_14px_-4px_rgba(0,0,0,0.35),inset_0_1px_0_rgba(255,255,255,0.32)] ring-1 ring-white/20 ${className}`}
+      className={`${sizeClass} relative overflow-hidden shrink-0 flex items-center justify-center shadow-[0_4px_10px_-3px_rgba(0,0,0,0.32)] ring-1 ring-white/20 ${className}`}
       style={{
         background: `linear-gradient(135deg, ${brand.primaryColor} 0%, ${brand.secondaryColor} 100%)`,
       }}
       title={brand.label}
     >
-      {/* Subtle glossy corner sheen */}
-      <div
-        className="pointer-events-none absolute -top-3 -right-3 w-8 h-8 rounded-full opacity-25"
-        style={{ background: "#ffffff" }}
-      />
       <div className="relative w-full h-full flex items-center justify-center">
         {brand.renderEmblem()}
       </div>
     </div>
   );
-}
+});

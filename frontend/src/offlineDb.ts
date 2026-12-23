@@ -27,9 +27,11 @@ export function generateId(): string {
   return `offline-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const IDR_FORMATTER = new Intl.NumberFormat("id-ID");
+
 export function formatRupiah(amount: number): string {
   const neg = amount < 0;
-  const formatted = new Intl.NumberFormat("id-ID").format(Math.abs(amount));
+  const formatted = IDR_FORMATTER.format(Math.abs(amount));
   return neg ? `-Rp${formatted}` : `Rp${formatted}`;
 }
 

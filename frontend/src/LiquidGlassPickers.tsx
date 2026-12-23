@@ -197,7 +197,7 @@ export function LiquidGlassSelect({
         createPortal(
           <div
             onClick={() => setOpen(false)}
-            className="fixed inset-0 z-[95] bg-slate-950/55 backdrop-blur-md flex items-end sm:items-center justify-center sm:p-4 liquid-backdrop-enter"
+            className="fixed inset-0 z-[95] bg-slate-950/60 flex items-end sm:items-center justify-center sm:p-4 liquid-backdrop-enter"
             role="presentation"
           >
             <div
@@ -454,7 +454,7 @@ export function LiquidGlassDatePicker({
         createPortal(
           <div
             onClick={() => setOpen(false)}
-            className="fixed inset-0 z-[95] bg-slate-950/55 backdrop-blur-md flex items-end sm:items-center justify-center sm:p-4 liquid-backdrop-enter"
+            className="fixed inset-0 z-[95] bg-slate-950/60 flex items-end sm:items-center justify-center sm:p-4 liquid-backdrop-enter"
             role="presentation"
           >
             <div
